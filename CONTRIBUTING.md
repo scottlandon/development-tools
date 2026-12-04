@@ -92,6 +92,8 @@ A weekly workflow (`price-check.yml`) opens an issue when `PRICES_VERIFIED` is m
 
 Bump the crate version (`cc-usage` inherits `version` from `[workspace.package]` in the root `Cargo.toml`), merge, then
 push a tag named `<tool>-v<version>`, for example `cc-usage-v0.2.0`; the workflow fails if the tag and the crate
-version disagree. The Release workflow first runs fmt, clippy and the tests on macOS and Linux, and generates
+version disagree. Don't create the release in GitHub's web interface: that tags the code without bumping the
+version, so the workflow fails and leaves an empty release marked Latest. Push the tag and let the workflow create
+the release. The Release workflow first runs fmt, clippy and the tests on macOS and Linux, and generates
 `THIRD-PARTY-LICENSES.md`. It then builds the four targets and attaches the archives (binary, README, `LICENSE`,
 `THIRD-PARTY-LICENSES.md`), with `SHA256SUMS` and a signed build-provenance attestation, to a GitHub release.

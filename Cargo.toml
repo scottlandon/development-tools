@@ -6,7 +6,7 @@ members = ["tools/*"]
 edition = "2024"
 rust-version = "1.88"
 publish = false
-version = "0.1.0"
+version = "0.1.1"
 license = "MIT"
 repository = "https://github.com/scottlandon/development-tools"
 
