@@ -21,4 +21,4 @@ Worth reporting:
   model names, timestamps, project folder names and a fast-mode yes/no flag should survive parsing;
 - a crash or unbounded resource use on a crafted transcript file.
 
-Only the latest release is supported.
+Only the latest release of each tool is supported.

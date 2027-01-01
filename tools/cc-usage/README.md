@@ -15,8 +15,8 @@ nothing except Claude Code's `*.jsonl` transcripts. [What it reads, exactly](#wh
 
 You need macOS or Linux. Windows is not supported.
 
-**Prebuilt binary.** Download the archive for your platform from the
-[releases page](https://github.com/scottlandon/development-tools/releases/latest)
+**Prebuilt binary.** Download the archive for your platform from the newest `cc-usage` release on the
+[releases page](https://github.com/scottlandon/development-tools/releases)
 (`aarch64-apple-darwin` = Apple silicon, `x86_64-apple-darwin` = Intel Mac, and the two `linux-musl`
 builds for x86-64 and arm64 Linux). Check it against `SHA256SUMS`, unpack, and put `cc-usage` on your `PATH`:
 

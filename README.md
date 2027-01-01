@@ -11,6 +11,7 @@ Each tool lives in its own crate under [`tools/`](tools) and ships as a standalo
 | Tool | What it does |
 |------|--------------|
 | [`cc-usage`](tools/cc-usage) | A responsive terminal UI for your daily [Claude Code](https://claude.com/claude-code) token usage and API-equivalent cost: daily chart and table, per-model / per-project / per-session breakdowns, and a live tokens-per-minute graph. It re-flows to whatever size pane you run it in. |
+| [`mdview`](tools/mdview) | A terminal markdown renderer and pager: pipe markdown in and read it with colours and syntax-highlighted code blocks. |
 
 ![cc-usage showing a daily cost chart and table](tools/cc-usage/docs/daily.png)
 
@@ -28,14 +29,15 @@ More will land here over time.
 
 ## Install
 
-**Prebuilt binary** (macOS and Linux, Apple silicon / Intel / arm64 / x86-64): download the archive for your
-platform from the [latest release](https://github.com/scottlandon/development-tools/releases/latest), check it
-against `SHA256SUMS` (or with `gh attestation verify`), unpack it, and put the binary on your `PATH`.
+**Prebuilt binary** (macOS and Linux, Apple silicon / Intel / arm64 / x86-64): each tool is released separately, so
+find the newest release of the one you want on the
+[releases page](https://github.com/scottlandon/development-tools/releases), download the archive for your platform,
+check it against `SHA256SUMS` (or with `gh attestation verify`), unpack it, and put the binary on your `PATH`.
 
 **From source** with a [Rust toolchain](https://rustup.rs) (1.88 or newer; the workspace uses the 2024 edition):
 
 ```sh
-cargo install --locked --git https://github.com/scottlandon/development-tools cc-usage
+cargo install --locked --git https://github.com/scottlandon/development-tools cc-usage   # or mdview
 ```
 
 or from a clone: `cargo install --locked --path tools/cc-usage` (or `scripts/install.sh`, which builds in release mode
@@ -57,6 +59,9 @@ folder names and a fast-mode yes/no flag per message, writes no files, and makes
 enforce this.
 [Details and a way to verify it yourself](tools/cc-usage/README.md#what-it-reads-exactly).
 
+`mdview` reads markdown from standard input and writes to your terminal; it writes no files and makes no network
+connections.
+
 ## Repository layout
 
 ```
@@ -73,7 +78,8 @@ enforce this.
 ├── scripts/            install.sh (build and install a tool), screenshots.sh (regenerate the README images)
 ├── .github/            CI, release and price-check workflows, Dependabot, issue / PR templates
 └── tools/
-    └── cc-usage/       one crate per tool
+    ├── cc-usage/       one crate per tool
+    └── mdview/
 ```
 
 ## Development
@@ -87,8 +93,8 @@ cargo build --release                           # optimised binaries in target/r
 ```
 
 To add a tool: `cargo new tools/<name>`. The workspace picks up `tools/*` automatically, and the new
-crate can inherit the shared `edition`, `version`, `rust-version` and `license` with
-`edition.workspace = true` etc. Lints are configured once in `[workspace.lints]` in the root `Cargo.toml`
+crate can inherit the shared `edition`, `rust-version` and `license` with
+`edition.workspace = true` etc. Give it its own `version`: tools are released separately. Lints are configured once in `[workspace.lints]` in the root `Cargo.toml`
 (clippy pedantic plus a few restriction lints, `unsafe` forbidden); a new tool's `Cargo.toml` must opt in
 with `[lints]` and `workspace = true`.
 
