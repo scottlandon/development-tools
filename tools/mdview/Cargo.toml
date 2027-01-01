@@ -1,0 +1,18 @@
+[package]
+name = "mdview"
+description = "Terminal markdown renderer and pager"
+# mdview is versioned on its own; the workspace version belongs to cc-usage's release history.
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+crossterm = "0.29.0"
+pulldown-cmark = "0.13"
+syntect = { version = "5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
