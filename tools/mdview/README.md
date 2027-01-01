@@ -44,7 +44,7 @@ mdview README.md                                # a file
 mdview README.md CONTRIBUTING.md                # several: :n and :p move between them
 cat README.md | mdview                          # standard input
 curl -sL URL | mdview intro.md - outro.md       # - is standard input, among files
-mdview --theme=light README.md
+mdview --theme=solarized-dark README.md
 mdview README.md > out.txt                      # not a terminal: print plain text, no pager
 mdview --color=always README.md | less -R       # keep the colours through a pipe
 ```
@@ -86,7 +86,7 @@ Printed text is wrapped to the terminal's width, or to 80 columns if there is no
 |--------|---------|
 | `--color=auto\|always\|never` | `auto` (default) colours only when standard output is a terminal and `NO_COLOR` is unset or empty. Without colour there are no escape sequences at all, and the layout is the same, except that headings of levels three to six keep their `#` marks. `always` wins over `NO_COLOR`. |
 | `--links=auto\|always\|never` | Clickable links ([OSC 8](https://gist.github.com/egmontkob/eb114294efbcd5adb1944c9f3cb5feda)). Needs colour. |
-| `--theme=dark\|light` | Match your terminal's background. Default `dark`. The `MDVIEW_THEME` environment variable sets it too; the flag wins. |
+| `--theme=NAME` | `auto` (default), `dark`, `light`, `solarized-dark` or `solarized-light`; see [Themes](#themes). The `MDVIEW_THEME` environment variable sets it too; the flag wins. |
 | `--pager` | Use the pager even for a document that fits on the screen. |
 | `-P`, `--no-pager` | Never use the pager: print and exit. |
 | `--follow` | Watch a file and show it again when it changes; see [Following a file](#following-a-file). |
@@ -95,6 +95,32 @@ Printed text is wrapped to the terminal's width, or to 80 columns if there is no
 
 A value can also be given as the next argument (`--color never`). An unknown option or value is an error (exit
 status 2).
+
+### Themes
+
+| Theme | Colours |
+|-------|---------|
+| `dark` | Your terminal's own bright colours, for a dark background |
+| `light` | Darker shades from the 256-colour table, for a light background |
+| `solarized-dark`, `solarized-light` | [Solarized](https://ethanschoonover.com/solarized/)'s exact colours, code blocks included. They need a terminal with 24-bit colour, and leave the background and the ordinary text as your terminal has them |
+| `auto` (default) | `dark` or `light`, whichever suits your terminal's background |
+
+`auto` never picks a Solarized theme: name it to use it.
+
+To choose, `auto` goes by the first of these that answers:
+
+1. The terminal, asked for its background colour (OSC 11). A light colour gets `light`. mdview waits at most about
+   a fifth of a second, and most terminals answer at once, whether or not they know the question.
+2. The `COLORFGBG` environment variable, which some terminals set (`foreground;background`): a background of 7 or
+   9–15 is light, 0–6 or 8 dark.
+3. Otherwise, `dark`.
+
+The terminal isn't asked if it is `TERM=dumb` or the Linux console, if mdview is a background job, or if you have
+already typed something it hasn't read (which would otherwise be lost); steps 2 and 3 still apply. When output isn't a
+terminal or colour is off, nothing is looked at and `auto` means `dark`, so `mdview --color=always … | less -R` is
+dark unless you say otherwise. Inside tmux or screen the answer depends on the multiplexer.
+
+If `auto` gets it wrong, name the theme: `--theme=light`, or `export MDVIEW_THEME=light` in your shell's startup file.
 
 ### Links
 
@@ -168,7 +194,7 @@ scroll without the option.
 - Footnotes, shown as `[^1]` with their definitions where you wrote them
 - Horizontal rules
 - YAML (`---`) or TOML (`+++`) front matter at the start of a document is hidden
-- Dark and light themes
+- Dark and light themes, picked to suit the terminal's background, and Solarized ones
 - Safe to point at a file you don't trust: control characters and escape sequences in the document, including ones
   written as entities such as `&#27;`, are shown as text (`^[`, `^G`, `<9B>`) instead of reaching your terminal
 

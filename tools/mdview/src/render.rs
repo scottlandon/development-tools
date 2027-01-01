@@ -1372,6 +1372,56 @@ mod tests {
     }
 
     #[test]
+    fn solarized_themes_use_exact_colours_and_the_solarized_syntax_themes() {
+        const ACCENTS: [&str; 3] = ["38;2;211;54;130", "38;2;38;139;210", "38;2;133;153;0"];
+        let markdown = format!("{LEVELS}\n`c`\n\n---\n\n```rust\nfn main() {{ let x = \"s\"; }}\n```\n");
+        for (theme, syntax, muted, sixth) in [
+            (
+                Theme::SolarizedDark,
+                "Solarized (dark)",
+                "38;2;88;110;117",
+                "2;3;38;2;147;161;161",
+            ),
+            (
+                Theme::SolarizedLight,
+                "Solarized (light)",
+                "38;2;147;161;161",
+                "3;38;2;88;110;117",
+            ),
+        ] {
+            assert_eq!(theme.palette().syntax, syntax);
+            assert!(HIGHLIGHT.1.themes.contains_key(syntax), "{syntax}");
+            let out = rendered(
+                &markdown,
+                &Options {
+                    theme,
+                    ..options(WIDTH)
+                },
+            );
+            assert_eq!(strip(&out), strip(&ansi(&markdown)));
+            let [first, second, third] = ACCENTS;
+            for (word, style) in [
+                ("One", format!("1;{first}")),
+                ("Two", format!("1;{second}")),
+                ("Three", format!("1;{third}")),
+                ("Four", "1".to_string()),
+                ("Five", "1;3".to_string()),
+                ("Six", sixth.to_string()),
+            ] {
+                let line = out.lines().find(|l| strip(l) == word).unwrap();
+                assert!(line.starts_with(&format!("\x1b[{style}m{word}")), "{line:?}");
+            }
+            assert!(out.contains("\x1b[38;2;42;161;152m`c`"), "{out:?}");
+            assert!(out.contains(&format!("\x1b[{muted}m───")), "{out:?}");
+            // Nothing from the terminal's own palette.
+            assert!(!out.contains("38;5;"), "{out:?}");
+            // The string in the code is Solarized's cyan.
+            let code = out.lines().find(|l| strip(l).contains("fn main")).unwrap();
+            assert!(code.contains("\x1b[38;2;42;161;152m"), "{code:?}");
+        }
+    }
+
+    #[test]
     fn front_matter_at_the_start_is_hidden() {
         for matter in [
             "---\ntitle: x\ntags: [a]\n---\n",

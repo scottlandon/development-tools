@@ -4,9 +4,10 @@
 //! [`Args`] a field, match the flag in [`parse`], apply it in [`Args::options`] and describe it in
 //! [`USAGE`].
 
+use crate::background::{self, Interrupted, Rgb};
 use crate::render;
 use crate::source;
-use crate::theme::Theme;
+use crate::theme::{self, ThemeChoice};
 use std::ffi::OsString;
 
 pub(crate) const USAGE: &str = "\
@@ -27,7 +28,8 @@ Options:
       --links=WHEN  auto (default), always or never: clickable links (OSC 8), which
                     hide the address. Needs colour. auto turns them off in terminals
                     known not to support them
-      --theme=NAME  dark (default) or light, to suit your terminal's background.
+      --theme=NAME  auto (default), dark, light, solarized-dark or solarized-light.
+                    auto is dark or light to suit your terminal's background.
                     MDVIEW_THEME sets it too
       --pager       Open the pager even for a document that fits on the screen
   -P, --no-pager    Never open the pager
@@ -73,7 +75,7 @@ pub(crate) enum Paging {
 pub(crate) struct Args {
     color: When,
     links: When,
-    theme: Option<Theme>,
+    theme: Option<ThemeChoice>,
     pub(crate) paging: Paging,
     /// Watch the files for changes.
     pub(crate) follow: bool,
@@ -100,14 +102,18 @@ pub(crate) struct Environment {
     no_hyperlinks: bool,
     /// `MDVIEW_THEME`, if it is set to something.
     theme: Option<OsString>,
+    /// `TERM`, empty if unset.
+    term: OsString,
+    /// `COLORFGBG`, in which some terminals say what their colours are.
+    colorfgbg: Option<OsString>,
 }
 
 impl Environment {
     /// Reads what matters through `var`, which looks an environment variable up.
     pub(crate) fn new(stdout_is_terminal: bool, var: impl Fn(&str) -> Option<OsString>) -> Self {
         let is_set = |name| var(name).is_some_and(|v| !v.is_empty());
-        let term = var("TERM").unwrap_or_default();
-        let term = term.to_string_lossy();
+        let term_value = var("TERM").unwrap_or_default();
+        let term = term_value.to_string_lossy();
         // Multiplexers only pass links on if configured to.
         let no_hyperlinks = is_set("TMUX")
             || is_set("STY")
@@ -120,6 +126,8 @@ impl Environment {
             no_color: is_set("NO_COLOR"),
             no_hyperlinks,
             theme: var("MDVIEW_THEME").filter(|v| !v.is_empty()),
+            colorfgbg: var("COLORFGBG"),
+            term: term_value,
         }
     }
 }
@@ -151,13 +159,10 @@ impl Args {
                 When::Never => false,
                 When::Auto => env.stdout_is_terminal && !env.no_hyperlinks,
             };
-        let theme = match (self.theme, &env.theme) {
-            (Some(theme), _) => theme,
-            (None, Some(name)) => name
-                .to_str()
-                .and_then(Theme::from_name)
-                .ok_or_else(|| format!("MDVIEW_THEME takes dark or light, not `{}`", name.display()))?,
-            (None, None) => Theme::default(),
+        // `auto` stands as the default theme until `detect_theme`.
+        let theme = match self.theme_choice(env)? {
+            ThemeChoice::Fixed(theme) => theme,
+            ThemeChoice::Auto => theme::Theme::default(),
         };
         Ok(render::Options {
             color,
@@ -165,6 +170,35 @@ impl Args {
             theme,
             width,
         })
+    }
+
+    /// The flag's theme, or else the environment's, or else `auto`.
+    fn theme_choice(&self, env: &Environment) -> Result<ThemeChoice, String> {
+        match (self.theme, &env.theme) {
+            (Some(choice), _) => Ok(choice),
+            (None, Some(name)) => name.to_str().and_then(ThemeChoice::from_name).ok_or_else(|| {
+                let name = name.display();
+                format!("MDVIEW_THEME takes {}, not `{name}`", theme::NAMES)
+            }),
+            (None, None) => Ok(ThemeChoice::Auto),
+        }
+    }
+
+    /// Settles `auto` in `options`, asking the terminal with `query` if need be. It is left dark,
+    /// and nothing is asked, unless there is colour to be seen on a terminal.
+    ///
+    /// Call it once all input has been read: whatever produces it may be using the terminal too.
+    pub(crate) fn detect_theme(
+        &self,
+        env: &Environment,
+        options: &mut render::Options,
+        query: impl FnOnce() -> Result<Option<Rgb>, Interrupted>,
+    ) -> Result<(), Interrupted> {
+        if self.theme_choice(env) == Ok(ThemeChoice::Auto) && env.stdout_is_terminal && options.color {
+            let colorfgbg = env.colorfgbg.as_deref().and_then(|v| v.to_str());
+            options.theme = background::theme(&env.term.to_string_lossy(), colorfgbg, query)?;
+        }
+        Ok(())
     }
 }
 
@@ -206,8 +240,8 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
             "--links" => parsed.links = When::parse(flag, &value()?)?,
             "--theme" => {
                 let name = value()?;
-                let theme = Theme::from_name(&name);
-                parsed.theme = Some(theme.ok_or_else(|| format!("{flag} takes dark or light, not `{name}`"))?);
+                let choice = ThemeChoice::from_name(&name);
+                parsed.theme = Some(choice.ok_or_else(|| format!("{flag} takes {}, not `{name}`", theme::NAMES))?);
             }
             _ => return Err(unexpected()),
         }
@@ -224,6 +258,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::Theme;
 
     fn command(args: &[&str]) -> Result<Command, String> {
         parse(args.iter().map(OsString::from))
@@ -263,10 +298,76 @@ mod tests {
         assert_eq!(theme(&[], &[("MDVIEW_THEME", "")]), Theme::Dark);
         assert_eq!(theme(&["--theme=dark"], &[("MDVIEW_THEME", "light")]), Theme::Dark);
         assert_eq!(theme(&["--theme", "light"], &[("MDVIEW_THEME", "junk")]), Theme::Light);
+        assert_eq!(
+            theme(&[], &[("MDVIEW_THEME", "solarized-light")]),
+            Theme::SolarizedLight
+        );
+        assert_eq!(theme(&["--theme=solarized-dark"], &[]), Theme::SolarizedDark);
 
         let env = environment(true, &[("MDVIEW_THEME", "solarized")]);
         let error = view(&[]).options(&env, 80).err().unwrap();
         assert!(error.contains("MDVIEW_THEME") && error.contains("solarized"), "{error}");
+    }
+
+    /// The theme in the end, and whether the terminal was asked, when it would say it is white.
+    fn detected(args: &[&str], stdout_is_terminal: bool, vars: &[(&str, &str)]) -> (Theme, bool) {
+        let env = environment(stdout_is_terminal, vars);
+        let mut options = options(args, &env);
+        let mut asked = false;
+        view(args)
+            .detect_theme(&env, &mut options, || {
+                asked = true;
+                Ok(Some(Rgb([1.0; 3])))
+            })
+            .unwrap();
+        (options.theme, asked)
+    }
+
+    #[test]
+    fn auto_is_the_default_and_asks_a_terminal_that_shows_colour() {
+        for (args, vars) in [
+            (&[][..], &[][..]),
+            (&["--theme=auto"], &[]),
+            (&[], &[("MDVIEW_THEME", "auto")]),
+            // The flag wins over the variable, whatever is in it.
+            (&["--theme=auto"], &[("MDVIEW_THEME", "dark")]),
+        ] {
+            assert_eq!(detected(args, true, vars), (Theme::Light, true), "{args:?} {vars:?}");
+        }
+    }
+
+    #[test]
+    fn auto_does_not_ask_when_there_is_nothing_to_colour_or_no_terminal() {
+        // Nor does it go by COLORFGBG then.
+        let light = ("COLORFGBG", "0;15");
+        for (args, stdout_is_terminal, vars) in [
+            (&[][..], false, &[light][..]),
+            (&["--color=always"], false, &[light]),
+            (&["--color=never"], true, &[light]),
+            (&[], true, &[light, ("NO_COLOR", "1")]),
+        ] {
+            let found = detected(args, stdout_is_terminal, vars);
+            assert_eq!(found, (Theme::Dark, false), "{args:?} {vars:?}");
+        }
+    }
+
+    #[test]
+    fn a_named_theme_is_not_second_guessed() {
+        assert_eq!(detected(&["--theme=dark"], true, &[]), (Theme::Dark, false));
+        let vars = [("MDVIEW_THEME", "solarized-dark")];
+        assert_eq!(detected(&[], true, &vars), (Theme::SolarizedDark, false));
+        assert_eq!(
+            detected(&["--theme=solarized-light"], true, &vars),
+            (Theme::SolarizedLight, false)
+        );
+    }
+
+    #[test]
+    fn a_terminal_that_cannot_be_asked_leaves_it_to_colorfgbg() {
+        for term in ["dumb", "linux"] {
+            let vars = [("TERM", term), ("COLORFGBG", "0;15")];
+            assert_eq!(detected(&[], true, &vars), (Theme::Light, false), "{term}");
+        }
     }
 
     #[test]

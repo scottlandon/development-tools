@@ -59,8 +59,8 @@ folder names and a fast-mode yes/no flag per message, writes no files, and makes
 enforce this.
 [Details and a way to verify it yourself](tools/cc-usage/README.md#what-it-reads-exactly).
 
-`mdview` reads only standard input and the files you name on its command line, and writes to your terminal; it writes
-no files and makes no network connections.
+`mdview` reads only standard input and the files you name on its command line (and, from your terminal, your keys and
+its background colour), and writes to your terminal; it writes no files and makes no network connections.
 
 ## Repository layout
 

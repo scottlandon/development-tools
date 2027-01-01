@@ -1,6 +1,7 @@
 //! mdview: a terminal markdown renderer and pager, for files or standard input.
 
 mod args;
+mod background;
 mod pager;
 mod render;
 mod sanitize;
@@ -24,7 +25,7 @@ fn main() -> ExitCode {
             let env = Environment::new(io::stdout().is_terminal(), |name| std::env::var_os(name));
             // The width isn't known yet; this is to complain before waiting on standard input.
             return match args.options(&env, 80) {
-                Ok(options) => view(&args, options),
+                Ok(options) => view(&args, &env, options),
                 Err(message) => usage_error(&message),
             };
         }
@@ -55,7 +56,7 @@ fn usage_error(message: &str) -> ExitCode {
 
 /// Reads every input and shows those that could be read. Like `cat`, one that can't be is reported
 /// and passed over, and the exit status says so at the end.
-fn view(args: &Args, options: render::Options) -> ExitCode {
+fn view(args: &Args, env: &Environment, mut options: render::Options) -> ExitCode {
     let inputs = args.inputs();
     let mut documents = Vec::new();
     let mut failures = Vec::new();
@@ -78,6 +79,11 @@ fn view(args: &Args, options: render::Options) -> ExitCode {
     }
     if documents.is_empty() {
         return ExitCode::FAILURE;
+    }
+    // Only now that the input has ended is the terminal surely free to be asked about its colour.
+    if args.detect_theme(env, &mut options, background::query).is_err() {
+        // Ctrl-C, typed while waiting for the answer: the status a shell gives for it.
+        return ExitCode::from(130);
     }
     // The pager hides what was just printed, so it repeats the first complaint.
     let notice = failures.into_iter().next();

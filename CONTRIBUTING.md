@@ -28,8 +28,8 @@ CI runs the same on macOS and Linux. Windows isn't supported yet.
 
 ## Tests
 
-`mdview` has unit tests next to its code and end-to-end tests in `tools/mdview/tests/cli.rs`, including one that
-drives its pager through a pseudo-terminal (macOS only). The rest of this section is about `cc-usage`.
+`mdview` has unit tests next to its code and end-to-end tests in `tools/mdview/tests/`, including some that drive
+it through a pseudo-terminal (macOS only). The rest of this section is about `cc-usage`.
 
 - **Unit tests** sit next to the code. `src/ui/tests.rs` renders the whole UI into an in-memory terminal at many sizes.
 - **Golden frames** (`tests/golden/*.txt`) are text snapshots of whole screens. After an intended UI change, review
