@@ -16,6 +16,7 @@ fn run_with(args: &[&str], env: &[(&str, &str)], stdin: &str) -> Output {
     let mut child = Command::new(BIN)
         .args(args)
         .env_remove("NO_COLOR")
+        .env_remove("MDVIEW_THEME")
         .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -73,12 +74,29 @@ fn links_are_clickable_only_when_asked_for_or_on_a_terminal() {
 }
 
 #[test]
+fn the_theme_is_chosen_by_flag_or_environment() {
+    let dark = printed(&["--color=always"], &[]);
+    let light = printed(&["--color=always", "--theme=light"], &[]);
+    assert_ne!(dark, light);
+    assert_eq!(printed(&["--color=always"], &[("MDVIEW_THEME", "light")]), light);
+    assert_eq!(
+        printed(&["--color=always", "--theme", "dark"], &[("MDVIEW_THEME", "light")]),
+        dark
+    );
+
+    let out = run_with(&[], &[("MDVIEW_THEME", "blue")], SAMPLE);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("MDVIEW_THEME"));
+}
+
+#[test]
 fn a_bad_flag_value_is_a_usage_error() {
     for args in [
         &["--color=sometimes"][..],
         &["--color"],
         &["--colour=never"],
         &["--links=maybe"],
+        &["--theme=blue"],
     ] {
         let out = run(args, SAMPLE);
         assert_eq!(out.status.code(), Some(2), "{args:?}");

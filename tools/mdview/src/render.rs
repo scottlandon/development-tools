@@ -2,7 +2,7 @@
 
 use crate::sanitize;
 use crate::table::Table;
-use crate::theme::{self, Palette};
+use crate::theme::{Palette, Theme};
 use crate::wrap::{LINK_END, Wrapper};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, LinkType, Parser, Tag, TagEnd};
 use std::borrow::Cow;
@@ -27,6 +27,7 @@ pub(crate) struct Options {
     pub(crate) color: bool,
     /// Make links clickable (OSC 8) and leave their addresses out. Only used with `color`.
     pub(crate) links: bool,
+    pub(crate) theme: Theme,
     /// The columns to lay out for.
     pub(crate) width: usize,
 }
@@ -116,7 +117,7 @@ impl Renderer {
     fn new(options: Options) -> Self {
         Renderer {
             options,
-            palette: &theme::DARK,
+            palette: options.theme.palette(),
             blocks: Vec::new(),
             lists: Vec::new(),
             gap: false,
@@ -704,6 +705,7 @@ mod tests {
         Options {
             color: true,
             links: false,
+            theme: Theme::Dark,
             width,
         }
     }
@@ -1065,6 +1067,27 @@ mod tests {
     }
 
     #[test]
+    fn the_light_theme_has_its_own_colours_and_the_same_text() {
+        let markdown = "# H\n\n## I\n\n> `c`\n\n```rust\nfn main() { let x = \"s\"; }\n```\n\n| a |\n|---|\n\n---\n";
+        let dark = ansi(markdown);
+        let light = rendered(
+            markdown,
+            &Options {
+                theme: Theme::Light,
+                ..options(WIDTH)
+            },
+        );
+        assert_eq!(strip(&dark), strip(&light));
+        for code in ["38;5;90m", "38;5;25m", "38;5;125m", "38;5;243m"] {
+            assert!(light.contains(code) && !dark.contains(code), "{code}: {light:?}");
+        }
+        for code in ["38;5;13m", "38;5;14m", "38;5;8m"] {
+            assert!(!light.contains(code), "{code}: {light:?}");
+        }
+        assert!(highlight_colours(&light).is_disjoint(&highlight_colours(&dark)));
+    }
+
+    #[test]
     fn a_rule_spans_the_width() {
         assert_eq!(lines("---"), ["─".repeat(WIDTH)]);
     }
@@ -1328,6 +1351,7 @@ ls
                     &Options {
                         color: false,
                         links: true,
+                        theme: Theme::Light,
                         width,
                     },
                 );

@@ -8,7 +8,7 @@ mod table;
 mod theme;
 mod wrap;
 
-use args::{Args, Command, Environment, USAGE};
+use args::{Command, Environment, USAGE};
 use crossterm::terminal;
 use pager::Pager;
 use std::io::{self, IsTerminal, Read, Write};
@@ -16,13 +16,17 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let result = match args::parse(std::env::args_os().skip(1)) {
-        Ok(Command::View(args)) => run(&args),
+        Ok(Command::View(args)) => {
+            let env = Environment::new(io::stdout().is_terminal(), |name| std::env::var_os(name));
+            // The width isn't known yet; this is to complain before waiting on standard input.
+            match args.options(&env, 80) {
+                Ok(options) => run(options),
+                Err(message) => return usage_error(&message),
+            }
+        }
         Ok(Command::Help) => io::stdout().write_all(USAGE.as_bytes()),
         Ok(Command::Version) => writeln!(io::stdout(), "mdview {}", env!("CARGO_PKG_VERSION")),
-        Err(message) => {
-            eprintln!("mdview: {message}\n\n{USAGE}");
-            return ExitCode::from(2);
-        }
+        Err(message) => return usage_error(&message),
     };
     match result {
         Err(e) if e.kind() != io::ErrorKind::BrokenPipe => {
@@ -33,10 +37,14 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: &Args) -> io::Result<()> {
-    let stdout_is_terminal = io::stdout().is_terminal();
-    let env = Environment::new(stdout_is_terminal, |name| std::env::var_os(name));
+fn usage_error(message: &str) -> ExitCode {
+    eprintln!("mdview: {message}\n\n{USAGE}");
+    ExitCode::from(2)
+}
 
+/// Shows the markdown on standard input, laid out for the terminal's width rather than the one in
+/// `options`.
+fn run(options: render::Options) -> io::Result<()> {
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
 
@@ -45,10 +53,13 @@ fn run(args: &Args) -> io::Result<()> {
         .ok()
         .filter(|&(width, _)| width > 0)
         .unwrap_or((80, 24));
-    let options = args.options(&env, usize::from(term_width));
+    let options = render::Options {
+        width: usize::from(term_width),
+        ..options
+    };
 
     // When piped, stream directly without the pager
-    if !stdout_is_terminal {
+    if !io::stdout().is_terminal() {
         let stdout = io::stdout();
         let mut out = stdout.lock();
         return render::render(&input, &options, &mut out);

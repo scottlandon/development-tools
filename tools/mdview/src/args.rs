@@ -5,6 +5,7 @@
 //! [`USAGE`].
 
 use crate::render;
+use crate::theme::Theme;
 use std::ffi::OsString;
 
 pub(crate) const USAGE: &str = "\
@@ -22,6 +23,8 @@ Options:
       --links=WHEN  auto (default), always or never: clickable links (OSC 8), which
                     hide the address. Needs colour. auto turns them off in terminals
                     known not to support them
+      --theme=NAME  dark (default) or light, to suit your terminal's background.
+                    MDVIEW_THEME sets it too
   -h, --help        Print this help
   -V, --version     Print the version
 ";
@@ -51,6 +54,7 @@ impl When {
 pub(crate) struct Args {
     color: When,
     links: When,
+    theme: Option<Theme>,
 }
 
 /// What the command line asks for.
@@ -69,6 +73,8 @@ pub(crate) struct Environment {
     no_color: bool,
     /// The terminal is one that would drop a hyperlink, and its address with it.
     no_hyperlinks: bool,
+    /// `MDVIEW_THEME`, if it is set to something.
+    theme: Option<OsString>,
 }
 
 impl Environment {
@@ -88,13 +94,14 @@ impl Environment {
             stdout_is_terminal,
             no_color: is_set("NO_COLOR"),
             no_hyperlinks,
+            theme: var("MDVIEW_THEME").filter(|v| !v.is_empty()),
         }
     }
 }
 
 impl Args {
-    /// How to render for `width` columns.
-    pub(crate) fn options(&self, env: &Environment, width: usize) -> render::Options {
+    /// How to render for `width` columns, or what is wrong with the environment.
+    pub(crate) fn options(&self, env: &Environment, width: usize) -> Result<render::Options, String> {
         let color = match self.color {
             When::Always => true,
             When::Never => false,
@@ -107,7 +114,20 @@ impl Args {
                 When::Never => false,
                 When::Auto => env.stdout_is_terminal && !env.no_hyperlinks,
             };
-        render::Options { color, links, width }
+        let theme = match (self.theme, &env.theme) {
+            (Some(theme), _) => theme,
+            (None, Some(name)) => name
+                .to_str()
+                .and_then(Theme::from_name)
+                .ok_or_else(|| format!("MDVIEW_THEME takes dark or light, not `{}`", name.display()))?,
+            (None, None) => Theme::default(),
+        };
+        Ok(render::Options {
+            color,
+            links,
+            theme,
+            width,
+        })
     }
 }
 
@@ -133,6 +153,11 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
             "-V" | "--version" if inline.is_none() => return Ok(Command::Version),
             "--color" => parsed.color = When::parse(flag, &value()?)?,
             "--links" => parsed.links = When::parse(flag, &value()?)?,
+            "--theme" => {
+                let name = value()?;
+                let theme = Theme::from_name(&name);
+                parsed.theme = Some(theme.ok_or_else(|| format!("{flag} takes dark or light, not `{name}`"))?);
+            }
             _ => return Err(unexpected()),
         }
     }
@@ -162,16 +187,34 @@ mod tests {
 
     fn colored(args: &[&str], stdout_is_terminal: bool, no_color: bool) -> bool {
         let vars: &[_] = if no_color { &[("NO_COLOR", "1")] } else { &[] };
-        view(args).options(&environment(stdout_is_terminal, vars), 80).color
+        options(args, &environment(stdout_is_terminal, vars)).color
+    }
+
+    fn options(args: &[&str], env: &Environment) -> render::Options {
+        view(args).options(env, 80).unwrap()
     }
 
     fn linked(args: &[&str], stdout_is_terminal: bool, vars: &[(&str, &str)]) -> bool {
-        view(args).options(&environment(stdout_is_terminal, vars), 80).links
+        options(args, &environment(stdout_is_terminal, vars)).links
+    }
+
+    #[test]
+    fn the_theme_comes_from_the_flag_then_the_environment() {
+        let theme = |args, vars: &[_]| options(args, &environment(true, vars)).theme;
+        assert_eq!(theme(&[], &[]), Theme::Dark);
+        assert_eq!(theme(&[], &[("MDVIEW_THEME", "light")]), Theme::Light);
+        assert_eq!(theme(&[], &[("MDVIEW_THEME", "")]), Theme::Dark);
+        assert_eq!(theme(&["--theme=dark"], &[("MDVIEW_THEME", "light")]), Theme::Dark);
+        assert_eq!(theme(&["--theme", "light"], &[("MDVIEW_THEME", "junk")]), Theme::Light);
+
+        let env = environment(true, &[("MDVIEW_THEME", "solarized")]);
+        let error = view(&[]).options(&env, 80).err().unwrap();
+        assert!(error.contains("MDVIEW_THEME") && error.contains("solarized"), "{error}");
     }
 
     #[test]
     fn an_empty_no_color_does_not_count() {
-        assert!(view(&[]).options(&environment(true, &[("NO_COLOR", "")]), 80).color);
+        assert!(options(&[], &environment(true, &[("NO_COLOR", "")])).color);
     }
 
     #[test]
@@ -237,6 +280,7 @@ mod tests {
             (&["--color=sometimes"], "not `sometimes`"),
             (&["--color="], "not ``"),
             (&["--colour=never"], "unexpected argument `--colour=never`"),
+            (&["--theme=blue"], "not `blue`"),
             (&["--help=me"], "unexpected argument"),
             (&["README.md"], "unexpected argument `README.md`"),
         ] {
