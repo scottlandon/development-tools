@@ -3,7 +3,7 @@
 use crate::sanitize;
 use crate::table::Table;
 use crate::theme::{Palette, Theme};
-use crate::wrap::{LINK_END, Wrapper};
+use crate::wrap::{LINK_END, Wrapper, clip};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, LinkType, Parser, Tag, TagEnd};
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -95,6 +95,8 @@ struct Link {
     text: String,
     /// An image stands in for the words.
     has_image: bool,
+    /// An `<address>` may sit in a link's words; only the outer link counts.
+    depth: u32,
 }
 
 struct Image {
@@ -183,8 +185,12 @@ impl Renderer {
         self.put(out, &escape)
     }
 
-    /// `text` in a foreground colour, leaving whatever else is in force, such as bold, alone.
+    /// `text` in a foreground colour, leaving whatever else is in force, such as bold, alone. A
+    /// heading keeps its own colour throughout.
     fn colored<W: Write>(&mut self, out: &mut Wrapper<W>, color: &str, text: &str) -> io::Result<()> {
+        if self.heading.is_some() {
+            return self.put(out, text);
+        }
         self.style(out, color)?;
         self.put(out, text)?;
         self.style(out, "39")
@@ -320,27 +326,19 @@ impl Renderer {
                 } else {
                     self.start_block(out)?;
                 }
-                self.colored(out, self.palette.muted, &format!("[^{label}]:"))?;
+                let marker = format!("[^{label}]:");
+                // A short label stays put while its text wraps beside it; a long one wraps too.
+                let hangs = marker.width() < out.available() / 2;
+                self.colored(out, self.palette.muted, &marker)?;
                 self.put(out, " ")?;
-                let column = out.hang();
+                let column = if hangs { out.hang() } else { 4 };
                 out.push_indent(column);
                 self.blocks.push(Block::Footnote);
                 self.at_marker = true;
             }
             Tag::Link {
                 link_type, dest_url, ..
-            } => {
-                let target = self.target(link_type, &dest_url);
-                if let Some(target) = &target {
-                    self.open_link(out, target)?;
-                }
-                self.link = Some(Link {
-                    url: dest_url.to_string(),
-                    target,
-                    text: String::new(),
-                    has_image: false,
-                });
-            }
+            } => self.start_link(out, link_type, &dest_url)?,
             Tag::Image { dest_url, title, .. } => {
                 self.image = Some(Image {
                     url: dest_url.to_string(),
@@ -477,6 +475,26 @@ impl Renderer {
         hyperlink_target(&url)
     }
 
+    fn start_link<W: Write>(&mut self, out: &mut Wrapper<W>, link_type: LinkType, url: &str) -> io::Result<()> {
+        // Hyperlinks can't be nested: ending the inner one would end both.
+        if let Some(link) = &mut self.link {
+            link.depth += 1;
+            return Ok(());
+        }
+        let target = self.target(link_type, url);
+        if let Some(target) = &target {
+            self.open_link(out, target)?;
+        }
+        self.link = Some(Link {
+            url: url.to_string(),
+            target,
+            text: String::new(),
+            has_image: false,
+            depth: 0,
+        });
+        Ok(())
+    }
+
     fn open_link<W: Write>(&mut self, out: &mut Wrapper<W>, target: &str) -> io::Result<()> {
         self.links_opened += 1;
         let escape = format!("\x1b]8;id=md{};{target}\x1b\\", self.links_opened);
@@ -490,6 +508,12 @@ impl Renderer {
     }
 
     fn end_link<W: Write>(&mut self, out: &mut Wrapper<W>) -> io::Result<()> {
+        if let Some(link) = &mut self.link
+            && link.depth > 0
+        {
+            link.depth -= 1;
+            return Ok(());
+        }
         let Some(link) = self.link.take() else { return Ok(()) };
         let says_where = link.text == link.url;
         let show_address = if link.target.is_some() {
@@ -511,13 +535,7 @@ impl Renderer {
 
     /// An address in brackets, after what it belongs to.
     fn address<W: Write>(&mut self, out: &mut Wrapper<W>, url: &str) -> io::Result<()> {
-        let text = format!(" ({url})");
-        // A heading keeps its own colour.
-        if self.heading.is_some() {
-            self.put(out, &text)
-        } else {
-            self.colored(out, self.palette.muted, &text)
-        }
+        self.colored(out, self.palette.muted, &format!(" ({url})"))
     }
 
     /// Everything inside an image is its alternative text, which only goes in its label.
@@ -584,8 +602,14 @@ impl Renderer {
         };
         out.set_preformatted(true);
         let border_len = border_len(out);
-        let top = match &lang {
-            Some(lang) => format!("┌─ {lang} {}", "─".repeat(border_len.saturating_sub(lang.width() + 3))),
+        // The label is cut to fit; in a very narrow terminal it is left off altogether.
+        let label = lang.as_deref().filter(|_| border_len > 3);
+        let top = match label {
+            Some(lang) => {
+                let lang = clip(lang, border_len - 3);
+                let bar = "─".repeat(border_len.saturating_sub(lang.width() + 3));
+                format!("┌─ {lang} {bar}")
+            }
             None => format!("┌{}", "─".repeat(border_len)),
         };
         writeln!(out, "{}{top}{}", self.sgr(self.palette.muted), self.sgr("0"))?;
@@ -639,12 +663,7 @@ impl Renderer {
         if let Some(link) = &mut self.link {
             link.text.push_str(code);
         }
-        let text = format!("`{code}`");
-        if self.heading.is_some() {
-            self.put(out, &text)
-        } else {
-            self.colored(out, self.palette.code, &text)
-        }
+        self.colored(out, self.palette.code, &format!("`{code}`"))
     }
 
     fn horizontal_rule<W: Write>(&mut self, out: &mut Wrapper<W>) -> io::Result<()> {
@@ -980,6 +999,14 @@ mod tests {
     }
 
     #[test]
+    fn long_labels_do_not_push_past_the_width() {
+        let markdown = "x[^a-very-long-footnote-label-indeed]\n\n[^a-very-long-footnote-label-indeed]: text\n\n```a-very-long-language-name-indeed\n```\n";
+        for line in ansi_at(markdown, NARROW).lines() {
+            assert!(visible_width(line) <= NARROW, "{line:?}");
+        }
+    }
+
+    #[test]
     fn footnotes_are_marked_and_their_definitions_shown() {
         let markdown = "One[^1] and two[^note].\n\n[^1]: First.\n[^note]: Second, which is long enough to wrap.\n\n    More of it.\n\nEnd.";
         assert_eq!(
@@ -1070,6 +1097,27 @@ mod tests {
                 assert_eq!(opened, line.matches("\x1b]8;;\x1b\\").count(), "{line:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_link_inside_a_link_does_not_split_it() {
+        let out = linked("[see <me@inner.org> now](http://outer.org) after", 80);
+        assert_eq!(out.matches("\x1b]8;id=").count(), 1, "{out:?}");
+        assert!(out.contains(&format!("now{END} after")), "{out:?}");
+        assert_eq!(
+            lines("[a <http://i.org>](http://o.org)"),
+            ["a http://i.org (http://o.org)"]
+        );
+    }
+
+    #[test]
+    fn nothing_in_a_heading_changes_its_colour() {
+        let out = ansi("# `a` ![b](c.png) [d](http://e) f[^1]\n\n[^1]: g");
+        let heading = out.lines().next().unwrap();
+        assert!(
+            !heading.contains("\x1b[39m") && !heading.contains("38;5;8"),
+            "{heading:?}"
+        );
     }
 
     #[test]
