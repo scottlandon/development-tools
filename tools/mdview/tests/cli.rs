@@ -33,7 +33,7 @@ fn prints_without_a_pager_when_stdout_is_not_a_terminal() {
     let out = run(&[], SAMPLE);
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
-    for expected in ["# WELCOME TO MDVIEW", "• First item", "☑ Parse markdown", "println!"] {
+    for expected in ["Welcome to mdview\n═", "• First item", "☑ Parse markdown", "println!"] {
         assert!(text.contains(expected), "missing {expected:?} in {text:?}");
     }
     assert!(!text.contains("\x1b[?1049h"), "entered the alternate screen");
@@ -185,8 +185,9 @@ fn several_inputs_are_printed_in_order_under_their_names() {
     assert!(out.status.success(), "{out:?}");
     let text = stdout(&out);
     let sample = printed(&[], &[]);
-    let start =
-        format!("==> {FIXTURE} <==\n{sample}\n==> standard input <==\nfrom the pipe\n\n==> {README} <==\n# MDVIEW\n");
+    let start = format!(
+        "==> {FIXTURE} <==\n{sample}\n==> standard input <==\nfrom the pipe\n\n==> {README} <==\nmdview\n══════\n"
+    );
     assert!(text.starts_with(&start), "{text}");
     assert!(!text.contains('\x1b'), "{text:?}");
 }
@@ -206,7 +207,7 @@ fn a_missing_file_or_a_directory_is_reported_and_the_rest_shown() {
 
         let among = run(&[bad, FIXTURE], "");
         assert_eq!(among.status.code(), Some(1), "{among:?}");
-        assert!(stdout(&among).contains("# WELCOME TO MDVIEW"), "{among:?}");
+        assert!(stdout(&among).contains("Welcome to mdview"), "{among:?}");
         assert!(stderr(&among).contains(reason), "{among:?}");
     }
 }

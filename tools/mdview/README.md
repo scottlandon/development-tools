@@ -84,7 +84,7 @@ Printed text is wrapped to the terminal's width, or to 80 columns if there is no
 
 | Option | Meaning |
 |--------|---------|
-| `--color=auto\|always\|never` | `auto` (default) colours only when standard output is a terminal and `NO_COLOR` is unset or empty. Without colour there are no escape sequences at all, and the layout is the same. `always` wins over `NO_COLOR`. |
+| `--color=auto\|always\|never` | `auto` (default) colours only when standard output is a terminal and `NO_COLOR` is unset or empty. Without colour there are no escape sequences at all, and the layout is the same, except that headings of levels three to six keep their `#` marks. `always` wins over `NO_COLOR`. |
 | `--links=auto\|always\|never` | Clickable links ([OSC 8](https://gist.github.com/egmontkob/eb114294efbcd5adb1944c9f3cb5feda)). Needs colour. |
 | `--theme=dark\|light` | Match your terminal's background. Default `dark`. The `MDVIEW_THEME` environment variable sets it too; the flag wins. |
 | `--pager` | Use the pager even for a document that fits on the screen. |
@@ -138,7 +138,7 @@ The status bar ends with the heading of the section at the top of the screen.
 
 Type `/` (or `?` to look backward), the text, and `Enter`; `Backspace` edits and `Esc` cancels. The search is for
 plain text, not a pattern. It ignores case unless what you typed has a capital in it. It looks at the text as it is on
-screen (so a level-one heading is in capitals there), one line at a time: a phrase wrapped over two lines isn't found.
+screen, one line at a time: a phrase wrapped over two lines isn't found.
 All matches are highlighted, the view jumps so that the next one is near the top, and past the last it carries on from
 the other end, saying so. An empty `/` repeats the last search.
 
@@ -153,7 +153,9 @@ scroll without the option.
 
 - Word wrapping to the terminal's width, which the pager follows when you resize the window. Continuation lines
   stay indented under their list item and keep a quotation's `│`; CJK characters and emoji count as two columns
-- Headings with colour, bold and underline rules
+- Headings shown as text, without their `#` marks and in the case you wrote them, told apart by style: levels one
+  and two are bold and coloured with a `═` or `─` rule beneath, three is bold and coloured, four bold, five bold
+  italic, and six grey italic. Without colour, levels three to six keep their `#` marks
 - **Bold**, *italic*, ~~strikethrough~~ and `inline code`
 - Syntax-highlighted fenced code blocks, for any language in
   [syntect](https://github.com/trishume/syntect)'s default set (Rust, Python, JavaScript, Go, Bash, JSON, YAML, SQL,

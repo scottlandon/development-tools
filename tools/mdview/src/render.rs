@@ -24,7 +24,8 @@ static HIGHLIGHT: LazyLock<(SyntaxSet, ThemeSet)> =
 /// How to render a document.
 #[derive(Clone, Copy)]
 pub(crate) struct Options {
-    /// Style the output. Without it there are no escape sequences at all; the layout is the same.
+    /// Style the output. Without it there are no escape sequences at all, and the headings that only
+    /// their style would tell apart are marked with `#`.
     pub(crate) color: bool,
     /// Make links clickable (OSC 8) and leave their addresses out. Only used with `color`.
     pub(crate) links: bool,
@@ -66,7 +67,7 @@ pub(crate) struct Heading {
     pub(crate) line: usize,
     /// 1 to 6.
     pub(crate) level: usize,
-    /// As it reads on screen.
+    /// As it reads on screen, without any `#` marks.
     pub(crate) text: String,
 }
 
@@ -240,7 +241,7 @@ impl Renderer {
     }
 
     /// `text` in a foreground colour, leaving whatever else is in force, such as bold, alone. A
-    /// heading keeps its own colour throughout.
+    /// heading keeps its own style throughout.
     fn colored<W: Write>(&mut self, out: &mut Wrapper<W>, color: &str, text: &str) -> io::Result<()> {
         if self.heading.is_some() {
             return self.put(out, text);
@@ -253,6 +254,11 @@ impl Renderer {
     /// Whether the text being written is in a block that is bold anyway.
     fn already_bold(&self) -> bool {
         self.heading.is_some() || self.table.as_ref().is_some_and(Table::in_head)
+    }
+
+    /// Whether the text being written is in a heading that is slanted anyway.
+    fn already_italic(&self) -> bool {
+        matches!(self.heading, Some(HeadingLevel::H5 | HeadingLevel::H6))
     }
 
     /// Ends the current line and leaves the blank one that separates blocks. The items of a tight
@@ -359,8 +365,8 @@ impl Renderer {
                     self.start_block(out)?;
                 }
             }
+            // The block is started at the end, once it is known that there is something in it.
             Tag::Heading { level, .. } => {
-                self.start_block(out)?;
                 self.heading = Some(level);
                 self.held = Some(String::new());
             }
@@ -372,7 +378,7 @@ impl Renderer {
             }
             Tag::Emphasis => {
                 self.italic += 1;
-                if self.italic == 1 {
+                if self.italic == 1 && !self.already_italic() {
                     self.style(out, "3")?;
                 }
             }
@@ -469,7 +475,6 @@ impl Renderer {
                 let text = self.held.take().unwrap_or_default();
                 self.heading = None;
                 self.render_heading(out, level, &text)?;
-                self.end_block(out)?;
             }
             TagEnd::Paragraph | TagEnd::HtmlBlock => self.end_block(out)?,
             TagEnd::Table => self.end_table(out)?,
@@ -491,7 +496,7 @@ impl Renderer {
             }
             TagEnd::Emphasis => {
                 self.italic = self.italic.saturating_sub(1);
-                if self.italic == 0 {
+                if self.italic == 0 && !self.already_italic() {
                     self.style(out, "23")?;
                 }
             }
@@ -670,9 +675,6 @@ impl Renderer {
         if let Some(code) = &mut self.code_block {
             code.text.push_str(text);
             Ok(())
-        } else if self.heading == Some(HeadingLevel::H1) {
-            // Uppercased here, not at the end, so that code and URLs in the heading keep their case.
-            self.put(out, &text.to_uppercase())
         } else {
             self.put(out, text)
         }
@@ -764,33 +766,37 @@ impl Renderer {
         Ok(())
     }
 
+    /// A heading as a block of its own: its words, styled by level, with a rule under the first two.
+    /// An empty one is left out, as there would be nothing to see.
     fn render_heading<W: Write>(&mut self, out: &mut Wrapper<W>, level: HeadingLevel, text: &str) -> io::Result<()> {
+        let shown = wrap::plain(text).trim().to_string();
+        if shown.is_empty() {
+            return Ok(());
+        }
+        self.start_block(out)?;
+        let level = level as usize;
         self.outline.headings.push(Heading {
             line: out.line_number(),
-            level: level as usize,
-            text: wrap::plain(text).trim().to_string(),
+            level,
+            text: shown,
         });
-        let (prefix, underline_char) = match level {
-            HeadingLevel::H1 => ("# ", Some('═')),
-            HeadingLevel::H2 => ("## ", Some('─')),
-            HeadingLevel::H3 => ("### ", None),
-            HeadingLevel::H4 => ("#### ", None),
-            HeadingLevel::H5 => ("##### ", None),
-            HeadingLevel::H6 => ("###### ", None),
-        };
-        let color = self.palette.headings[level as usize - 1];
 
-        write!(out, "{}{}{prefix}", self.sgr(color), self.sgr("1"))?;
-        out.hang();
+        write!(out, "{}", self.sgr(self.palette.headings[level - 1]))?;
+        // Without styles, nothing else would set these levels apart from the text around them.
+        if level > 2 && !self.options.color {
+            write!(out, "{} ", "#".repeat(level))?;
+            out.hang();
+        }
         write!(out, "{text}")?;
 
-        if let Some(ch) = underline_char {
+        if let Some(rule) = ["═", "─"].get(level - 1) {
             writeln!(out)?;
             let width = out.widest();
-            write!(out, "{}", ch.to_string().repeat(width))?;
+            write!(out, "{}", rule.repeat(width))?;
         }
 
-        writeln!(out, "{}", self.sgr("0"))
+        writeln!(out, "{}", self.sgr("0"))?;
+        self.end_block(out)
     }
 }
 
@@ -928,29 +934,134 @@ mod tests {
             .collect()
     }
 
+    /// Rendered with colour off.
+    fn bare(markdown: &str, width: usize) -> String {
+        rendered(
+            markdown,
+            &Options {
+                color: false,
+                ..options(width)
+            },
+        )
+    }
+
+    /// A heading of each level, `# One` to `###### Six`.
+    const LEVELS: &str = "# One\n## Two\n### Three\n#### Four\n##### Five\n###### Six\n";
+
     #[test]
-    fn a_level_one_heading_is_uppercased_coloured_and_underlined() {
-        assert_eq!(lines("# Title"), ["# TITLE", "═══════"]);
-        assert!(ansi("# Title").contains("\x1b[38;5;13m\x1b[1m# TITLE"));
+    fn headings_are_shown_without_marks_and_in_the_case_they_were_written() {
+        assert_eq!(plain(LEVELS), "One\n═══\n\nTwo\n───\n\nThree\n\nFour\n\nFive\n\nSix\n");
+        assert_eq!(lines("# macOS and iOS"), ["macOS and iOS", "═════════════"]);
     }
 
     #[test]
-    fn lower_headings_keep_their_case_and_only_level_two_is_underlined() {
-        assert_eq!(lines("## Sub"), ["## Sub", "──────"]);
-        assert_eq!(lines("### Three"), ["### Three"]);
-        assert_eq!(lines("###### Six"), ["###### Six"]);
+    fn without_colour_only_the_headings_with_no_rule_are_marked() {
+        assert_eq!(
+            bare(LEVELS, WIDTH),
+            "One\n═══\n\nTwo\n───\n\n### Three\n\n#### Four\n\n##### Five\n\n###### Six\n"
+        );
+        // A wrapped one lines up after its marks, and its words are still listed without them.
+        let markdown = "### A heading too long to fit";
+        assert_eq!(bare(markdown, NARROW), "### A heading too\n    long to fit\n");
+        let found = render_lines(
+            markdown,
+            &Options {
+                color: false,
+                ..options(NARROW)
+            },
+        )
+        .unwrap()
+        .headings;
+        assert_eq!(found[0].text, "A heading too long to fit");
+    }
+
+    #[test]
+    fn each_heading_level_has_a_style_of_its_own() {
+        let expected = [
+            (
+                Theme::Dark,
+                ["1;38;5;13", "1;38;5;14", "1;38;5;10", "1", "1;3", "2;3;38;5;7"],
+            ),
+            (
+                Theme::Light,
+                ["1;38;5;90", "1;38;5;25", "1;38;5;28", "1", "1;3", "3;38;5;240"],
+            ),
+        ];
+        let words = ["One", "Two", "Three", "Four", "Five", "Six"];
+        for (theme, styles) in expected {
+            let out = rendered(
+                LEVELS,
+                &Options {
+                    theme,
+                    ..options(WIDTH)
+                },
+            );
+            for (word, style) in words.into_iter().zip(styles) {
+                let line = out.lines().find(|l| strip(l) == word).unwrap();
+                assert!(line.starts_with(&format!("\x1b[{style}m{word}")), "{line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrapped_heading_has_a_rule_as_wide_as_its_widest_row() {
+        let markdown = "# A first heading that goes on and on";
+        assert_eq!(
+            narrow(markdown),
+            ["A first heading that", "goes on and on", "════════════════════"]
+        );
+        // The rule is styled like the words it is under.
+        for line in ansi_at(markdown, NARROW).lines() {
+            assert!(
+                line.contains("38;5;13m") && line.contains('\x1b') && line.ends_with("\x1b[0m"),
+                "{line:?}"
+            );
+        }
+        assert_eq!(narrow("> # Quoted heading"), ["│ Quoted heading", "│ ══════════════"]);
+        assert_eq!(lines("- item\n\n  ## In it"), ["• item", "  In it", "  ─────"]);
     }
 
     #[test]
     fn code_and_links_stay_inside_their_heading() {
         assert_eq!(
             lines("### The `--print` [flag](http://x/A)"),
-            ["### The `--print` flag (http://x/A)"]
+            ["The `--print` flag (http://x/A)"]
         );
         assert_eq!(
             lines("# Use `--Print` [now](http://x/Path)")[0],
-            "# USE `--Print` NOW (http://x/Path)"
+            "Use `--Print` now (http://x/Path)"
         );
+        let out = linked("## See `x` in [the manual](http://m.org)", WIDTH);
+        assert_eq!(strip(&out), "See `x` in the manual\n─────────────────────\n");
+        assert!(
+            out.contains("\x1b]8;id=md1;http://m.org\x1b\\\x1b[4mthe manual\x1b[24m"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn emphasis_in_a_heading_does_not_end_the_heading_s_own_style() {
+        assert!(ansi("### a *b* ~~c~~ d").contains("a \x1b[3mb\x1b[23m \x1b[9mc\x1b[29m d"));
+        // These are slanted throughout.
+        for markdown in ["##### a *b* **c** d", "###### a *b* **c** d"] {
+            let out = ansi(markdown);
+            assert!(!out.contains("\x1b[23m") && !out.contains("\x1b[22m"), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn underlined_headings_look_like_those_marked_with_hashes() {
+        assert_eq!(ansi("Title\n====="), ansi("# Title"));
+        assert_eq!(ansi("Sub *title*\n---"), ansi("## Sub *title*"));
+        assert_eq!(bare("Title\n=====", WIDTH), "Title\n═════\n");
+    }
+
+    #[test]
+    fn an_empty_heading_takes_no_room() {
+        let markdown = "a\n\n#\n\n###\n\nb\n\n##\n";
+        assert_eq!(plain(markdown), "a\n\nb\n");
+        assert_eq!(bare(markdown, WIDTH), "a\n\nb\n");
+        assert_eq!(headings(markdown, WIDTH).1, []);
     }
 
     #[test]
@@ -1268,7 +1379,7 @@ mod tests {
             "+++\ntitle = \"x\"\n+++\n",
             "\u{feff}---\r\ntitle: x\r\n---\r\n",
         ] {
-            assert_eq!(plain(&format!("{matter}\n# Body\n")), "# BODY\n══════\n", "{matter:?}");
+            assert_eq!(plain(&format!("{matter}\n# Body\n")), "Body\n════\n", "{matter:?}");
         }
         assert_eq!(plain("---\ntitle: x\n---\n"), "");
     }
@@ -1296,7 +1407,7 @@ mod tests {
         assert_eq!(lines("> one<br>two"), ["│ one", "│ two"]);
         assert_eq!(plain("a<br><br>b"), "a\n\nb\n");
         // Where there is only one line, it is a space.
-        assert_eq!(lines("### one<br>two"), ["### one two"]);
+        assert_eq!(lines("### one<br>two"), ["one two"]);
         assert_eq!(lines("| a<br>b |\n|---|")[1], "│ a b │");
         assert_eq!(lines("![a<br>b](p.png)"), ["[image: a b] (p.png)"]);
     }
@@ -1331,11 +1442,11 @@ mod tests {
             .map(|h| (h.level, h.text.as_str(), strip(&lines[h.line])))
             .collect();
         let expected = [
-            (1, "ONE `two`", "# ONE `two`"),
-            (2, "A heading too long to fit", "## A heading too"),
-            (3, "In a (http://x) list", "  ### In a"),
-            (4, "In a quote", "│ #### In a quote"),
-            (2, "Setext heading", "## Setext heading"),
+            (1, "One `two`", "One `two`"),
+            (2, "A heading too long to fit", "A heading too long"),
+            (3, "In a (http://x) list", "  In a (http://x)"),
+            (4, "In a quote", "│ In a quote"),
+            (2, "Setext heading", "Setext heading"),
         ];
         assert_eq!(found.len(), expected.len(), "{found:?}");
         for ((level, text, line), (want_level, want_text, want_line)) in found.into_iter().zip(expected) {
@@ -1351,10 +1462,8 @@ mod tests {
             assert_eq!(found.len(), 4, "{width}: {found:?}");
             for heading in found {
                 let line = strip(&lines[heading.line]);
-                assert!(
-                    line.starts_with(&"#".repeat(heading.level)),
-                    "{width}: {heading:?} {line:?}"
-                );
+                let first = heading.text.chars().next().unwrap();
+                assert!(line.starts_with(first), "{width}: {heading:?} {line:?}");
             }
         }
     }
@@ -1404,7 +1513,7 @@ mod tests {
     #[test]
     fn soft_breaks_are_spaces_and_hard_breaks_start_a_line() {
         assert_eq!(narrow("one\ntwo  \nthree\\\nfour"), ["one two", "three", "four"]);
-        assert_eq!(narrow("Two lines\nof title\n===")[0], "# TWO LINES OF TITLE");
+        assert_eq!(narrow("Two lines\nof title\n===")[0], "Two lines of title");
     }
 
     #[test]
@@ -1533,9 +1642,9 @@ mod tests {
     fn headings_wrap_and_their_rules_match_them() {
         assert_eq!(
             narrow("## A heading too long to fit"),
-            ["## A heading too", "   long to fit", "────────────────"]
+            ["A heading too long", "to fit", "──────────────────"]
         );
-        assert_eq!(narrow("## 漢字"), ["## 漢字", "───────"]);
+        assert_eq!(narrow("## 漢字"), ["漢字", "────"]);
     }
 
     #[test]
@@ -1660,7 +1769,11 @@ ls
     #[test]
     fn no_line_is_wider_than_the_width() {
         for width in [12, NARROW, 33, 80] {
-            for line in ansi_at(EVERYTHING, width).lines() {
+            let marked = bare(
+                "###### A heading of the lowest level, with supercalifragilistic words",
+                width,
+            );
+            for line in ansi_at(EVERYTHING, width).lines().chain(marked.lines()) {
                 assert!(visible_width(line) <= width, "{width}: {line:?}");
             }
         }
