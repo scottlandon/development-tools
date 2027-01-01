@@ -235,6 +235,13 @@ impl Renderer {
             }
             TagEnd::Link => {
                 if let Some(url) = self.link_url.take() {
+                    if self.heading_level.is_some() {
+                        // Headings are written in one go at their end, so this has to wait with the text.
+                        self.heading_buf.push_str(" (");
+                        self.heading_buf.push_str(&url);
+                        self.heading_buf.push(')');
+                        return Ok(());
+                    }
                     execute!(out, SetForegroundColor(Color::DarkGrey))?;
                     write!(out, " ({url})")?;
                     execute!(out, ResetColor)?;
@@ -258,7 +265,10 @@ impl Renderer {
     }
 
     fn emit_text<W: Write>(&mut self, text: &str, out: &mut W) -> io::Result<()> {
-        if self.heading_level.is_some() {
+        if self.heading_level == Some(HeadingLevel::H1) {
+            // Uppercased here, not at the end, so that code and URLs in the heading keep their case.
+            self.heading_buf.push_str(&text.to_uppercase());
+        } else if self.heading_level.is_some() {
             self.heading_buf.push_str(text);
         } else if self.in_code_block {
             self.code_block_buf.push_str(text);
@@ -295,6 +305,12 @@ impl Renderer {
     }
 
     fn inline_code<W: Write>(&mut self, code: &str, out: &mut W) -> io::Result<()> {
+        if self.heading_level.is_some() {
+            self.heading_buf.push('`');
+            self.heading_buf.push_str(code);
+            self.heading_buf.push('`');
+            return Ok(());
+        }
         execute!(out, SetForegroundColor(Color::Cyan))?;
         write!(out, "`{code}`")?;
         execute!(out, ResetColor)?;
@@ -327,16 +343,10 @@ impl Renderer {
         writeln!(out)?;
         execute!(out, SetForegroundColor(color), SetAttribute(Attribute::Bold))?;
 
-        let display_text = if matches!(level, HeadingLevel::H1) {
-            text.to_uppercase()
-        } else {
-            text.to_string()
-        };
-
-        writeln!(out, "{prefix}{display_text}")?;
+        writeln!(out, "{prefix}{text}")?;
 
         if let Some(ch) = underline_char {
-            let width = (prefix.len() + display_text.len()).min(self.term_width);
+            let width = (prefix.len() + text.len()).min(self.term_width);
             writeln!(out, "{}", ch.to_string().repeat(width))?;
         }
 
