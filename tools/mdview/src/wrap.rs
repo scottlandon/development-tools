@@ -276,6 +276,22 @@ impl<W: Write> Wrapper<W> {
             .all(|t| matches!(t, Token::Escape(_)))
     }
 
+    /// Ends the current line, if anything is on it.
+    pub(crate) fn break_line(&mut self) -> io::Result<()> {
+        if self.at_line_start() {
+            Ok(())
+        } else {
+            self.write_all(b"\n")
+        }
+    }
+
+    /// Leaves an empty line, which keeps the bars of any quotation it is in.
+    pub(crate) fn blank_line(&mut self) -> io::Result<()> {
+        self.break_line()?;
+        let prefix = self.current_prefix();
+        writeln!(self.out, "{}", prefix.text.trim_end())
+    }
+
     /// Columns left for content inside the current containers.
     pub(crate) fn available(&self) -> usize {
         self.width.saturating_sub(self.current_prefix().width)

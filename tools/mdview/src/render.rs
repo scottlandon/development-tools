@@ -42,18 +42,56 @@ pub(crate) fn render(markdown: &str, options: &Options, out: &mut impl Write) ->
     out.finish()
 }
 
+/// A block that other blocks can be inside.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Block {
+    Quote,
+    Item,
+    Footnote,
+}
+
+struct List {
+    /// The number of the next item, for an ordered list.
+    next: Option<u64>,
+    items: usize,
+    /// Whether its items are paragraphs, which get a blank line between them.
+    loose: bool,
+}
+
+struct CodeBlock {
+    lang: Option<String>,
+    text: String,
+}
+
+struct Image {
+    url: String,
+    title: String,
+    alt: String,
+    /// Images can be nested in one another's alternative text; only the outermost is shown.
+    depth: u32,
+}
+
 struct Renderer {
     options: Options,
     palette: &'static Palette,
-    list_stack: Vec<Option<u64>>,
-    in_code_block: bool,
-    code_block_lang: Option<String>,
-    code_block_buf: String,
-    heading_level: Option<HeadingLevel>,
-    heading_buf: String,
+    blocks: Vec<Block>,
+    lists: Vec<List>,
+    /// A blank line is owed before the next block.
+    gap: bool,
+    /// Nothing has followed the last bullet or footnote label yet, so a paragraph goes beside it.
+    at_marker: bool,
+    /// The last block was a footnote definition; those are kept together.
+    after_footnote: bool,
+    code_block: Option<CodeBlock>,
+    heading: Option<HeadingLevel>,
+    /// Inline content being collected rather than written, as its block is laid out in one go.
+    held: Option<String>,
+    image: Option<Image>,
     link_url: Option<String>,
-    bold: bool,
-    italic: bool,
+    // How deeply each inline style is nested.
+    bold: u32,
+    italic: u32,
+    strike: u32,
 }
 
 impl Renderer {
@@ -61,15 +99,19 @@ impl Renderer {
         Renderer {
             options,
             palette: &theme::DARK,
-            list_stack: Vec::new(),
-            in_code_block: false,
-            code_block_lang: None,
-            code_block_buf: String::new(),
-            heading_level: None,
-            heading_buf: String::new(),
+            blocks: Vec::new(),
+            lists: Vec::new(),
+            gap: false,
+            at_marker: false,
+            after_footnote: false,
+            code_block: None,
+            heading: None,
+            held: None,
+            image: None,
             link_url: None,
-            bold: false,
-            italic: false,
+            bold: 0,
+            italic: 0,
+            strike: 0,
         }
     }
 
@@ -82,8 +124,45 @@ impl Renderer {
         }
     }
 
-    fn style<W: Write>(&self, out: &mut Wrapper<W>, parameters: &str) -> io::Result<()> {
-        out.write_all(self.sgr(parameters).as_bytes())
+    /// Writes inline content, or holds on to it if its block isn't laid out yet.
+    fn put<W: Write>(&mut self, out: &mut Wrapper<W>, text: &str) -> io::Result<()> {
+        match &mut self.held {
+            Some(held) => held.push_str(text),
+            None => out.write_all(text.as_bytes())?,
+        }
+        Ok(())
+    }
+
+    fn style<W: Write>(&mut self, out: &mut Wrapper<W>, parameters: &str) -> io::Result<()> {
+        let escape = self.sgr(parameters);
+        self.put(out, &escape)
+    }
+
+    /// `text` in a foreground colour, leaving whatever else is in force, such as bold, alone.
+    fn colored<W: Write>(&mut self, out: &mut Wrapper<W>, color: &str, text: &str) -> io::Result<()> {
+        self.style(out, color)?;
+        self.put(out, text)?;
+        self.style(out, "39")
+    }
+
+    /// Ends the current line and leaves the blank one that separates blocks. The items of a tight
+    /// list have none inside them.
+    fn start_block<W: Write>(&mut self, out: &mut Wrapper<W>) -> io::Result<()> {
+        out.break_line()?;
+        let tight = self.blocks.last() == Some(&Block::Item) && self.lists.last().is_some_and(|l| !l.loose);
+        if self.gap && !tight {
+            out.blank_line()?;
+        }
+        self.gap = false;
+        self.at_marker = false;
+        self.after_footnote = false;
+        Ok(())
+    }
+
+    fn end_block<W: Write>(&mut self, out: &mut Wrapper<W>) -> io::Result<()> {
+        out.break_line()?;
+        self.gap = true;
+        Ok(())
     }
 
     fn render<'a, I, W>(&mut self, parser: I, out: &mut Wrapper<W>) -> io::Result<()>
@@ -92,7 +171,11 @@ impl Renderer {
         W: Write,
     {
         for event in parser {
-            self.handle_event(event, out)?;
+            if self.image.is_some() {
+                self.image_event(&event, out)?;
+            } else {
+                self.handle_event(event, out)?;
+            }
         }
         Ok(())
     }
@@ -101,20 +184,23 @@ impl Renderer {
         match event {
             Event::Start(tag) => self.start_tag(tag, out)?,
             Event::End(tag) => self.end_tag(tag, out)?,
-            Event::Text(text) => self.emit_text(text.as_ref(), out)?,
-            Event::Code(code) => self.inline_code(code.as_ref(), out)?,
-            Event::SoftBreak => self.emit_text(" ", out)?,
-            // A heading is written in one go at its end, so a break inside it can only be a space.
-            Event::HardBreak if self.heading_level.is_some() => self.heading_buf.push(' '),
+            Event::Text(text) => self.text(&text, out)?,
+            Event::Code(code) => self.inline_code(&code, out)?,
+            Event::SoftBreak => self.text(" ", out)?,
+            // Held text is laid out by its block, so a break inside it can only be a space.
+            Event::HardBreak if self.held.is_some() => self.put(out, " ")?,
             Event::HardBreak => writeln!(out)?,
             Event::Rule => self.horizontal_rule(out)?,
             Event::TaskListMarker(checked) => {
-                write!(out, "{} ", if checked { "☑" } else { "☐" })?;
+                self.put(out, if checked { "☑ " } else { "☐ " })?;
                 // Wrapped text lines up after the box, not under it.
                 let column = out.hang();
                 out.set_indent(column);
             }
-            Event::Html(html) => write!(out, "{html}")?,
+            Event::FootnoteReference(label) => {
+                self.colored(out, self.palette.muted, &format!("[^{label}]"))?;
+            }
+            Event::Html(html) => self.put(out, &html)?,
             _ => {}
         }
         Ok(())
@@ -122,83 +208,87 @@ impl Renderer {
 
     fn start_tag<W: Write>(&mut self, tag: Tag, out: &mut Wrapper<W>) -> io::Result<()> {
         match tag {
+            Tag::Paragraph => {
+                if self.blocks.last() == Some(&Block::Item)
+                    && let Some(list) = self.lists.last_mut()
+                {
+                    list.loose = true;
+                }
+                if self.at_marker {
+                    self.at_marker = false;
+                } else {
+                    self.start_block(out)?;
+                }
+            }
             Tag::Heading { level, .. } => {
-                self.heading_level = Some(level);
-                self.heading_buf.clear();
+                self.start_block(out)?;
+                self.heading = Some(level);
+                self.held = Some(String::new());
             }
             Tag::Strong => {
-                self.bold = true;
-                self.style(out, "1")?;
+                self.bold += 1;
+                // Headings are bold already.
+                if self.bold == 1 && self.heading.is_none() {
+                    self.style(out, "1")?;
+                }
             }
             Tag::Emphasis => {
-                self.italic = true;
-                self.style(out, "3")?;
+                self.italic += 1;
+                if self.italic == 1 {
+                    self.style(out, "3")?;
+                }
             }
             Tag::Strikethrough => {
-                self.style(out, "9")?;
-            }
-            Tag::CodeBlock(kind) => {
-                self.in_code_block = true;
-                self.code_block_lang = match kind {
-                    CodeBlockKind::Fenced(lang) if !lang.is_empty() => Some(lang.to_string()),
-                    _ => None,
-                };
-                self.code_block_buf.clear();
-                writeln!(out)?;
-                out.set_preformatted(true);
-                let border_len = border_len(out);
-                self.style(out, self.palette.muted)?;
-                if let Some(lang) = &self.code_block_lang {
-                    let bar = "─".repeat(border_len.saturating_sub(lang.width() + 3));
-                    writeln!(out, "┌─ {lang} {bar}")?;
-                } else {
-                    writeln!(out, "┌{}", "─".repeat(border_len))?;
+                self.strike += 1;
+                if self.strike == 1 {
+                    self.style(out, "9")?;
                 }
-                self.style(out, "0")?;
             }
+            Tag::CodeBlock(kind) => self.start_code_block(kind, out)?,
+            Tag::HtmlBlock | Tag::Table(_) => self.start_block(out)?,
             Tag::BlockQuote(_kind) => {
+                self.start_block(out)?;
                 out.push_quote();
-                writeln!(out)?;
+                self.blocks.push(Block::Quote);
             }
             Tag::List(start) => {
-                if self.list_stack.is_empty() {
-                    writeln!(out)?;
-                }
-                self.list_stack.push(start);
+                self.start_block(out)?;
+                self.lists.push(List {
+                    next: start,
+                    items: 0,
+                    loose: false,
+                });
             }
-            Tag::Item => {
-                let bullet = match self.list_stack.last_mut() {
-                    Some(Some(n)) => {
-                        let s = format!("{n}. ");
-                        *n += 1;
-                        s
-                    }
-                    Some(None) => "• ".to_string(),
-                    None => String::new(),
-                };
-                write!(out, "\n{bullet}")?;
-                // Everything else in the item, nested lists included, lines up after the bullet.
+            Tag::Item => self.start_item(out)?,
+            Tag::FootnoteDefinition(label) => {
+                if self.after_footnote && self.gap {
+                    out.break_line()?;
+                    self.gap = false;
+                } else {
+                    self.start_block(out)?;
+                }
+                self.colored(out, self.palette.muted, &format!("[^{label}]:"))?;
+                self.put(out, " ")?;
                 let column = out.hang();
                 out.push_indent(column);
+                self.blocks.push(Block::Footnote);
+                self.at_marker = true;
             }
             Tag::Link { dest_url, .. } => {
                 self.link_url = Some(dest_url.to_string());
             }
             Tag::Image { dest_url, title, .. } => {
-                self.style(out, self.palette.muted)?;
-                let label = if title.is_empty() {
-                    dest_url.as_ref()
-                } else {
-                    title.as_ref()
-                };
-                write!(out, "[image: {label}]")?;
-                self.style(out, "0")?;
+                self.image = Some(Image {
+                    url: dest_url.to_string(),
+                    title: title.to_string(),
+                    alt: String::new(),
+                    depth: 0,
+                });
             }
-            Tag::Table(_) => writeln!(out)?,
             Tag::TableHead => self.style(out, "1")?,
             Tag::TableCell => {
                 let first = out.at_line_start();
-                write!(out, "│ ")?;
+                self.put(out, "│ ")?;
                 // A row that wraps is set in, so that it doesn't read as another row.
                 if first {
                     out.hang();
@@ -209,77 +299,87 @@ impl Renderer {
         Ok(())
     }
 
+    fn start_item<W: Write>(&mut self, out: &mut Wrapper<W>) -> io::Result<()> {
+        out.break_line()?;
+        let mut bullet = String::new();
+        if let Some(list) = self.lists.last_mut() {
+            if list.items > 0 && list.loose {
+                out.blank_line()?;
+            }
+            list.items += 1;
+            bullet = match &mut list.next {
+                Some(n) => {
+                    *n += 1;
+                    format!("{}. ", *n - 1)
+                }
+                None => "• ".to_string(),
+            };
+        }
+        self.gap = false;
+        self.after_footnote = false;
+        self.put(out, &bullet)?;
+        // Everything else in the item, nested lists included, lines up after the bullet.
+        let column = out.hang();
+        out.push_indent(column);
+        self.blocks.push(Block::Item);
+        self.at_marker = true;
+        Ok(())
+    }
+
     fn end_tag<W: Write>(&mut self, tag: TagEnd, out: &mut Wrapper<W>) -> io::Result<()> {
         match tag {
             TagEnd::Heading(level) => {
-                let text = std::mem::take(&mut self.heading_buf);
-                self.heading_level = None;
+                let text = self.held.take().unwrap_or_default();
+                self.heading = None;
                 self.render_heading(out, level, &text)?;
+                self.end_block(out)?;
             }
-            TagEnd::Paragraph => {
-                writeln!(out, "\n")?;
-            }
+            TagEnd::Paragraph | TagEnd::HtmlBlock | TagEnd::Table => self.end_block(out)?,
             TagEnd::Strong => {
-                self.bold = false;
-                self.style(out, "22")?;
-                if self.italic {
-                    self.style(out, "3")?;
+                self.bold = self.bold.saturating_sub(1);
+                if self.bold == 0 && self.heading.is_none() {
+                    self.style(out, "22")?;
                 }
             }
             TagEnd::Emphasis => {
-                self.italic = false;
-                self.style(out, "23")?;
-                if self.bold {
-                    self.style(out, "1")?;
+                self.italic = self.italic.saturating_sub(1);
+                if self.italic == 0 {
+                    self.style(out, "23")?;
                 }
             }
             TagEnd::Strikethrough => {
-                self.style(out, "29")?;
-            }
-            TagEnd::CodeBlock => {
-                self.in_code_block = false;
-                self.write_highlighted_code(out)?;
-                self.code_block_buf.clear();
-                let border_len = border_len(out);
-                self.style(out, self.palette.muted)?;
-                writeln!(out, "└{}", "─".repeat(border_len))?;
-                out.set_preformatted(false);
-                self.style(out, "0")?;
-                writeln!(out)?;
-            }
-            TagEnd::BlockQuote(_kind) => {
-                out.pop();
-                self.style(out, "0")?;
-                writeln!(out)?;
-            }
-            TagEnd::Item => out.pop(),
-            TagEnd::List(_ordered) => {
-                self.list_stack.pop();
-                if self.list_stack.is_empty() {
-                    writeln!(out, "\n")?;
+                self.strike = self.strike.saturating_sub(1);
+                if self.strike == 0 {
+                    self.style(out, "29")?;
                 }
+            }
+            TagEnd::CodeBlock => self.end_code_block(out)?,
+            TagEnd::BlockQuote(_) => {
+                self.end_block(out)?;
+                self.blocks.pop();
+                out.pop();
+            }
+            TagEnd::Item => {
+                out.break_line()?;
+                self.blocks.pop();
+                self.at_marker = false;
+                out.pop();
+            }
+            TagEnd::FootnoteDefinition => {
+                self.end_block(out)?;
+                self.blocks.pop();
+                out.pop();
+                self.after_footnote = true;
+            }
+            TagEnd::List(_) => {
+                self.lists.pop();
+                self.end_block(out)?;
             }
             TagEnd::Link => {
                 if let Some(url) = self.link_url.take() {
-                    if self.heading_level.is_some() {
-                        // Headings are written in one go at their end, so this has to wait with the text.
-                        self.heading_buf.push_str(" (");
-                        self.heading_buf.push_str(&url);
-                        self.heading_buf.push(')');
-                        return Ok(());
-                    }
-                    self.style(out, self.palette.muted)?;
-                    write!(out, " ({url})")?;
-                    self.style(out, "0")?;
-                    if self.bold {
-                        self.style(out, "1")?;
-                    }
-                    if self.italic {
-                        self.style(out, "3")?;
-                    }
+                    self.address(out, &url)?;
                 }
             }
-            TagEnd::Table => writeln!(out)?,
             TagEnd::TableHead => {
                 self.style(out, "22")?;
                 writeln!(out, "│")?;
@@ -290,26 +390,94 @@ impl Renderer {
         Ok(())
     }
 
-    fn emit_text<W: Write>(&mut self, text: &str, out: &mut Wrapper<W>) -> io::Result<()> {
-        if self.heading_level == Some(HeadingLevel::H1) {
-            // Uppercased here, not at the end, so that code and URLs in the heading keep their case.
-            self.heading_buf.push_str(&text.to_uppercase());
-        } else if self.heading_level.is_some() {
-            self.heading_buf.push_str(text);
-        } else if self.in_code_block {
-            self.code_block_buf.push_str(text);
+    /// An address in brackets, after what it belongs to.
+    fn address<W: Write>(&mut self, out: &mut Wrapper<W>, url: &str) -> io::Result<()> {
+        let text = format!(" ({url})");
+        // A heading keeps its own colour.
+        if self.heading.is_some() {
+            self.put(out, &text)
         } else {
-            write!(out, "{text}")?;
+            self.colored(out, self.palette.muted, &text)
+        }
+    }
+
+    /// Everything inside an image is its alternative text, which only goes in its label.
+    fn image_event<W: Write>(&mut self, event: &Event, out: &mut Wrapper<W>) -> io::Result<()> {
+        let Some(image) = &mut self.image else { return Ok(()) };
+        match event {
+            Event::Text(text) | Event::Code(text) => image.alt.push_str(text),
+            Event::SoftBreak | Event::HardBreak => image.alt.push(' '),
+            Event::Start(Tag::Image { .. }) => image.depth += 1,
+            Event::End(TagEnd::Image) if image.depth > 0 => image.depth -= 1,
+            Event::End(TagEnd::Image) => {
+                if let Some(image) = self.image.take() {
+                    self.show_image(out, &image)?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
 
-    fn write_highlighted_code<W: Write>(&mut self, out: &mut Wrapper<W>) -> io::Result<()> {
-        let lang = self.code_block_lang.take();
-        let buf = std::mem::take(&mut self.code_block_buf);
+    fn show_image<W: Write>(&mut self, out: &mut Wrapper<W>, image: &Image) -> io::Result<()> {
+        let label = [&image.alt, &image.title, &image.url]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .map_or("", String::as_str);
+        self.colored(out, self.palette.muted, &format!("[image: {label}]"))?;
+        // Inside a link, it is the link's address that matters.
+        if self.link_url.is_none() && label != image.url {
+            self.address(out, &image.url)?;
+        }
+        Ok(())
+    }
 
+    fn text<W: Write>(&mut self, text: &str, out: &mut Wrapper<W>) -> io::Result<()> {
+        if let Some(code) = &mut self.code_block {
+            code.text.push_str(text);
+            Ok(())
+        } else if self.heading == Some(HeadingLevel::H1) {
+            // Uppercased here, not at the end, so that code and URLs in the heading keep their case.
+            self.put(out, &text.to_uppercase())
+        } else {
+            self.put(out, text)
+        }
+    }
+
+    fn start_code_block<W: Write>(&mut self, kind: CodeBlockKind, out: &mut Wrapper<W>) -> io::Result<()> {
+        self.start_block(out)?;
+        let lang = match kind {
+            CodeBlockKind::Fenced(lang) if !lang.is_empty() => Some(lang.to_string()),
+            _ => None,
+        };
+        out.set_preformatted(true);
+        let border_len = border_len(out);
+        let top = match &lang {
+            Some(lang) => format!("┌─ {lang} {}", "─".repeat(border_len.saturating_sub(lang.width() + 3))),
+            None => format!("┌{}", "─".repeat(border_len)),
+        };
+        writeln!(out, "{}{top}{}", self.sgr(self.palette.muted), self.sgr("0"))?;
+        self.code_block = Some(CodeBlock {
+            lang,
+            text: String::new(),
+        });
+        Ok(())
+    }
+
+    fn end_code_block<W: Write>(&mut self, out: &mut Wrapper<W>) -> io::Result<()> {
+        if let Some(code) = self.code_block.take() {
+            self.write_code(out, &code)?;
+        }
+        let bottom = "─".repeat(border_len(out));
+        writeln!(out, "{}└{bottom}{}", self.sgr(self.palette.muted), self.sgr("0"))?;
+        out.set_preformatted(false);
+        self.gap = true;
+        Ok(())
+    }
+
+    fn write_code<W: Write>(&self, out: &mut Wrapper<W>, code: &CodeBlock) -> io::Result<()> {
         if !self.options.color {
-            for line in buf.lines() {
+            for line in code.text.lines() {
                 writeln!(out, "  {line}")?;
             }
             return Ok(());
@@ -317,7 +485,8 @@ impl Renderer {
 
         let (syntax_set, theme_set) = &*HIGHLIGHT;
 
-        let syntax = lang
+        let syntax = code
+            .lang
             .as_deref()
             .and_then(|l| syntax_set.find_syntax_by_token(l))
             .unwrap_or_else(|| syntax_set.find_syntax_plain_text());
@@ -325,7 +494,7 @@ impl Renderer {
         let theme = &theme_set.themes[self.palette.syntax];
         let mut h = HighlightLines::new(syntax, theme);
 
-        for line in LinesWithEndings::from(buf.as_str()) {
+        for line in LinesWithEndings::from(code.text.as_str()) {
             let ranges = h.highlight_line(line, syntax_set).map_err(io::Error::other)?;
             let colored = syntect::util::as_24_bit_terminal_escaped(&ranges, false);
             let trimmed = colored.trim_end_matches('\n');
@@ -335,29 +504,19 @@ impl Renderer {
     }
 
     fn inline_code<W: Write>(&mut self, code: &str, out: &mut Wrapper<W>) -> io::Result<()> {
-        if self.heading_level.is_some() {
-            self.heading_buf.push('`');
-            self.heading_buf.push_str(code);
-            self.heading_buf.push('`');
-            return Ok(());
+        let text = format!("`{code}`");
+        if self.heading.is_some() {
+            self.put(out, &text)
+        } else {
+            self.colored(out, self.palette.code, &text)
         }
-        self.style(out, self.palette.code)?;
-        write!(out, "`{code}`")?;
-        self.style(out, "0")?;
-        if self.bold {
-            self.style(out, "1")?;
-        }
-        if self.italic {
-            self.style(out, "3")?;
-        }
-        Ok(())
     }
 
-    fn horizontal_rule<W: Write>(&self, out: &mut Wrapper<W>) -> io::Result<()> {
-        self.style(out, self.palette.muted)?;
+    fn horizontal_rule<W: Write>(&mut self, out: &mut Wrapper<W>) -> io::Result<()> {
+        self.start_block(out)?;
         let rule = "─".repeat(out.available().min(80));
-        writeln!(out, "\n{rule}\n")?;
-        self.style(out, "0")?;
+        writeln!(out, "{}{rule}{}", self.sgr(self.palette.muted), self.sgr("0"))?;
+        self.gap = true;
         Ok(())
     }
 
@@ -372,22 +531,17 @@ impl Renderer {
         };
         let color = self.palette.headings[level as usize - 1];
 
-        writeln!(out)?;
-        self.style(out, color)?;
-        self.style(out, "1")?;
-
-        write!(out, "{prefix}")?;
+        write!(out, "{}{}{prefix}", self.sgr(color), self.sgr("1"))?;
         out.hang();
-        writeln!(out, "{text}")?;
+        write!(out, "{text}")?;
 
         if let Some(ch) = underline_char {
+            writeln!(out)?;
             let width = out.widest();
-            writeln!(out, "{}", ch.to_string().repeat(width))?;
+            write!(out, "{}", ch.to_string().repeat(width))?;
         }
 
-        self.style(out, "0")?;
-        writeln!(out)?;
-        Ok(())
+        writeln!(out, "{}", self.sgr("0"))
     }
 }
 
@@ -496,7 +650,7 @@ mod tests {
         assert!(out.contains("\x1b[1mbold\x1b[22m"), "{out:?}");
         assert!(out.contains("\x1b[3mslanted\x1b[23m"), "{out:?}");
         assert!(out.contains("\x1b[9mgone\x1b[29m"), "{out:?}");
-        assert!(out.contains("\x1b[38;5;14m`code`\x1b[0m"), "{out:?}");
+        assert!(out.contains("\x1b[38;5;14m`code`\x1b[39m"), "{out:?}");
     }
 
     #[test]
@@ -563,7 +717,64 @@ mod tests {
             lines("see [the site](https://example.com) now"),
             ["see the site (https://example.com) now"]
         );
-        assert!(plain("![alt](pic.png)").contains("[image: pic.png]"));
+    }
+
+    #[test]
+    fn an_image_is_labelled_once_by_its_alternative_text() {
+        assert_eq!(lines("![a *cat*](pic.png \"title\")"), ["[image: a cat] (pic.png)"]);
+        assert_eq!(lines("![](pic.png \"title\")"), ["[image: title] (pic.png)"]);
+        assert_eq!(lines("![](pic.png)"), ["[image: pic.png]"]);
+        assert_eq!(
+            lines("[![a ![nested](x) badge](b.svg)](http://ci) done"),
+            ["[image: a nested badge] (http://ci) done"]
+        );
+    }
+
+    #[test]
+    fn strikethrough_and_bold_survive_code_and_links_inside_them() {
+        for markdown in ["~~a `b` c~~", "~~a [b](http://x) c~~", "~~a ![b](x.png) c~~"] {
+            let out = ansi(markdown);
+            let last = out.find(" c").unwrap();
+            assert!(!out[..last].contains("\x1b[0m"), "{out:?}");
+            assert!(!out[..last].contains("\x1b[29m"), "{out:?}");
+            assert!(out[last..].contains("\x1b[29m"), "{out:?}");
+        }
+        // Nested in itself, a style lasts until the outermost one ends.
+        let out = ansi("**a __b__ c**");
+        assert!(out.contains("\x1b[1ma b c\x1b[22m"), "{out:?}");
+    }
+
+    #[test]
+    fn footnotes_are_marked_and_their_definitions_shown() {
+        let markdown = "One[^1] and two[^note].\n\n[^1]: First.\n[^note]: Second, which is long enough to wrap.\n\n    More of it.\n\nEnd.";
+        assert_eq!(
+            plain(markdown),
+            "One[^1] and two[^note].\n\n[^1]: First.\n[^note]: Second, which is long enough to\n         wrap.\n\n         More of it.\n\nEnd.\n"
+        );
+    }
+
+    #[test]
+    fn blocks_are_separated_by_exactly_one_blank_line() {
+        let markdown = "# T\n\npara\n\n- a\n- b\n  - c\n- d\n\n> q\n\n1. e\n\n```\nf\n```\n\n---\n## U\n<div>g</div>\n\n| h |\n|---|\n\nlast\n";
+        let out = plain(markdown);
+        assert!(!out.starts_with('\n') && !out.ends_with("\n\n"), "{out:?}");
+        assert!(!out.contains("\n\n\n"), "{out:?}");
+        let blocks: Vec<usize> = out.trim_end().split("\n\n").map(|b| b.lines().count()).collect();
+        // Heading and rule, paragraph, list, quote, list, code, rule, heading, HTML, table, paragraph.
+        assert_eq!(blocks, [2, 1, 4, 1, 1, 3, 1, 2, 1, 1, 1], "{out}");
+    }
+
+    #[test]
+    fn tight_lists_have_no_blank_lines_and_loose_ones_do() {
+        assert_eq!(plain("- a\n  - b\n- c\n"), "• a\n  • b\n• c\n");
+        assert_eq!(plain("- a\n  ```\n  x\n  ```\n- c\n").lines().count(), 5);
+        assert_eq!(plain("- a\n\n- b\n\n  more\n- c\n"), "• a\n\n• b\n\n  more\n\n• c\n");
+        assert_eq!(plain("- [x] a\n\n- [ ] b\n"), "• ☑ a\n\n• ☐ b\n");
+    }
+
+    #[test]
+    fn a_blank_line_in_a_quotation_keeps_its_bar() {
+        assert_eq!(plain("> a\n>\n> b\n> > c\n\nd"), "│ a\n│\n│ b\n│\n│ │ c\n\nd\n");
     }
 
     #[test]
@@ -605,7 +816,7 @@ mod tests {
             lines,
             [
                 "some text \x1b[38;5;14m`let x =\x1b[0m",
-                "\x1b[38;5;14m1; let y = 2;`\x1b[0m"
+                "\x1b[38;5;14m1; let y = 2;`\x1b[39m"
             ]
         );
     }
@@ -674,6 +885,7 @@ mod tests {
             [
                 "│ • a quoted list",
                 "│   item which wraps",
+                "│",
                 "│ ┌─────────────────",
                 "│   x",
                 "│ └─────────────────"
