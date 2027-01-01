@@ -21,8 +21,7 @@ use std::ops::{ControlFlow, Range};
 use std::time::Duration;
 
 /// The keys, for the help screen and `--help`.
-pub(crate) const KEYS: &str = "\
-  j k, Down Up          one line down, up
+pub(crate) const KEYS: &str = "\x20 j k, Down Up          one line down, up
   Space f, b            a screen down, up (PgDn PgUp, Ctrl-F Ctrl-B)
   d u, Ctrl-D Ctrl-U    half a screen down, up
   g G, Home End         the top, the bottom
@@ -1557,6 +1556,13 @@ mod tests {
             "{status}"
         );
         assert_eq!(p.short_name("short.md"), "short.md");
+    }
+
+    #[test]
+    fn every_line_of_the_key_list_is_indented_alike() {
+        for line in KEYS.lines() {
+            assert!(line.starts_with("  ") && !line.starts_with("   "), "{line:?}");
+        }
     }
 
     #[test]
