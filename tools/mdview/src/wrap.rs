@@ -475,6 +475,38 @@ fn columns(token: Token, col: usize) -> usize {
     }
 }
 
+/// `text` cut to `width` columns if it is wider, ending in `…`, with any style it leaves open closed.
+pub(crate) fn clip(text: &str, width: usize) -> Cow<'_, str> {
+    if visible_width(text) <= width {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::new();
+    if width == 0 {
+        return Cow::Owned(out);
+    }
+    let mut style = Style::default();
+    let mut col = 0;
+    for token in tokens(text) {
+        match token {
+            Token::Escape(escape) => {
+                out.push_str(escape);
+                style.apply(escape);
+            }
+            Token::Space(s) | Token::Glyph(s, _) => {
+                // One column is kept for the marker.
+                if col + columns(token, col) >= width {
+                    break;
+                }
+                col += columns(token, col);
+                out.push_str(s);
+            }
+        }
+    }
+    out.push('…');
+    style.close(&mut out);
+    Cow::Owned(out)
+}
+
 /// Cuts a line that is too wide for the screen, marking the cut with a reversed `›`.
 pub(crate) fn truncate(line: &str, width: usize) -> Cow<'_, str> {
     if visible_width(line) <= width {
@@ -539,6 +571,15 @@ mod tests {
     #[test]
     fn closing_punctuation_stays_with_the_character_before_it() {
         assert_eq!(layout(4, "漢字。漢"), "漢\n字。\n漢");
+    }
+
+    #[test]
+    fn clipping_ends_in_an_ellipsis_and_closes_what_was_open() {
+        assert!(matches!(clip("abc", 3), Cow::Borrowed("abc")));
+        assert_eq!(clip("abcd", 3), "ab…");
+        assert_eq!(clip("\x1b[1mabcd\x1b[22m", 3), "\x1b[1mab…\x1b[0m");
+        assert_eq!(clip("漢字漢", 4), "漢…");
+        assert_eq!(clip("abc", 0), "");
     }
 
     #[test]

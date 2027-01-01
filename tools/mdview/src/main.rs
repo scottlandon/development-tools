@@ -4,6 +4,7 @@ mod args;
 mod pager;
 mod render;
 mod sanitize;
+mod table;
 mod theme;
 mod wrap;
 

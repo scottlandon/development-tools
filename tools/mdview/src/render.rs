@@ -1,9 +1,11 @@
 //! Markdown to styled terminal text.
 
 use crate::sanitize;
+use crate::table::Table;
 use crate::theme::{self, Palette};
 use crate::wrap::Wrapper;
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Parser, Tag, TagEnd};
+use std::borrow::Cow;
 use std::io::{self, Write};
 use std::sync::LazyLock;
 use syntect::easy::HighlightLines;
@@ -86,6 +88,7 @@ struct Renderer {
     heading: Option<HeadingLevel>,
     /// Inline content being collected rather than written, as its block is laid out in one go.
     held: Option<String>,
+    table: Option<Table>,
     image: Option<Image>,
     link_url: Option<String>,
     // How deeply each inline style is nested.
@@ -107,6 +110,7 @@ impl Renderer {
             code_block: None,
             heading: None,
             held: None,
+            table: None,
             image: None,
             link_url: None,
             bold: 0,
@@ -126,8 +130,14 @@ impl Renderer {
 
     /// Writes inline content, or holds on to it if its block isn't laid out yet.
     fn put<W: Write>(&mut self, out: &mut Wrapper<W>, text: &str) -> io::Result<()> {
+        // A table cell is one line, and its width must not depend on where it ends up.
+        let text = if self.table.is_some() && text.contains(['\n', '\t']) {
+            Cow::Owned(text.replace(['\n', '\t'], " "))
+        } else {
+            Cow::Borrowed(text)
+        };
         match &mut self.held {
-            Some(held) => held.push_str(text),
+            Some(held) => held.push_str(&text),
             None => out.write_all(text.as_bytes())?,
         }
         Ok(())
@@ -143,6 +153,11 @@ impl Renderer {
         self.style(out, color)?;
         self.put(out, text)?;
         self.style(out, "39")
+    }
+
+    /// Whether the text being written is in a block that is bold anyway.
+    fn already_bold(&self) -> bool {
+        self.heading.is_some() || self.table.as_ref().is_some_and(Table::in_head)
     }
 
     /// Ends the current line and leaves the blank one that separates blocks. The items of a tight
@@ -227,8 +242,7 @@ impl Renderer {
             }
             Tag::Strong => {
                 self.bold += 1;
-                // Headings are bold already.
-                if self.bold == 1 && self.heading.is_none() {
+                if self.bold == 1 && !self.already_bold() {
                     self.style(out, "1")?;
                 }
             }
@@ -245,7 +259,11 @@ impl Renderer {
                 }
             }
             Tag::CodeBlock(kind) => self.start_code_block(kind, out)?,
-            Tag::HtmlBlock | Tag::Table(_) => self.start_block(out)?,
+            Tag::HtmlBlock => self.start_block(out)?,
+            Tag::Table(aligns) => {
+                self.start_block(out)?;
+                self.table = Some(Table::new(aligns));
+            }
             Tag::BlockQuote(_kind) => {
                 self.start_block(out)?;
                 out.push_quote();
@@ -285,15 +303,7 @@ impl Renderer {
                     depth: 0,
                 });
             }
-            Tag::TableHead => self.style(out, "1")?,
-            Tag::TableCell => {
-                let first = out.at_line_start();
-                self.put(out, "│ ")?;
-                // A row that wraps is set in, so that it doesn't read as another row.
-                if first {
-                    out.hang();
-                }
-            }
+            Tag::TableCell => self.held = Some(String::new()),
             _ => {}
         }
         Ok(())
@@ -334,10 +344,21 @@ impl Renderer {
                 self.render_heading(out, level, &text)?;
                 self.end_block(out)?;
             }
-            TagEnd::Paragraph | TagEnd::HtmlBlock | TagEnd::Table => self.end_block(out)?,
+            TagEnd::Paragraph | TagEnd::HtmlBlock => self.end_block(out)?,
+            TagEnd::Table => self.end_table(out)?,
+            TagEnd::TableCell => {
+                if let (Some(table), Some(cell)) = (&mut self.table, self.held.take()) {
+                    table.push_cell(cell);
+                }
+            }
+            TagEnd::TableHead | TagEnd::TableRow => {
+                if let Some(table) = &mut self.table {
+                    table.end_row();
+                }
+            }
             TagEnd::Strong => {
                 self.bold = self.bold.saturating_sub(1);
-                if self.bold == 0 && self.heading.is_none() {
+                if self.bold == 0 && !self.already_bold() {
                     self.style(out, "22")?;
                 }
             }
@@ -380,13 +401,24 @@ impl Renderer {
                     self.address(out, &url)?;
                 }
             }
-            TagEnd::TableHead => {
-                self.style(out, "22")?;
-                writeln!(out, "│")?;
-            }
-            TagEnd::TableRow => writeln!(out, "│")?,
             _ => {}
         }
+        Ok(())
+    }
+
+    fn end_table<W: Write>(&mut self, out: &mut Wrapper<W>) -> io::Result<()> {
+        if let Some(table) = self.table.take() {
+            let border = (self.sgr(self.palette.muted), self.sgr("0"));
+            let head = (self.sgr("1"), self.sgr("22"));
+            let lines = table.lay_out(out.available(), &border, &head);
+            // Already fitted to the width, so there is nothing for the wrapper to break.
+            out.set_preformatted(true);
+            for line in lines {
+                writeln!(out, "{line}")?;
+            }
+            out.set_preformatted(false);
+        }
+        self.gap = true;
         Ok(())
     }
 
@@ -705,10 +737,62 @@ mod tests {
     }
 
     #[test]
-    fn tables_separate_cells_with_bars_and_embolden_the_head() {
-        let markdown = "| a | b |\n|---|---|\n| 1 | 2 |\n";
-        assert_eq!(lines(markdown), ["│ a│ b│", "│ 1│ 2│"]);
-        assert!(ansi(markdown).contains("\x1b[1m│ a"));
+    fn tables_are_boxed_and_aligned_with_a_bold_header() {
+        let markdown = "| name | n |\n|:---|--:|\n| a | 1 |\n| longer | 100 |\n";
+        assert_eq!(
+            lines(markdown),
+            [
+                "┌────────┬─────┐",
+                "│ name   │   n │",
+                "├────────┼─────┤",
+                "│ a      │   1 │",
+                "│ longer │ 100 │",
+                "└────────┴─────┘",
+            ]
+        );
+        assert!(ansi(markdown).contains("\x1b[1mname\x1b[22m"));
+    }
+
+    #[test]
+    fn styled_cells_are_measured_without_their_escapes() {
+        let markdown =
+            "| **H** | b |\n|---|---|\n| **bo** *it* ~~s~~ `c` | [l](http://x) |\n| one\ttab &#10; nl | y |\n";
+        assert_eq!(
+            lines(markdown),
+            [
+                "┌──────────────┬──────────────┐",
+                "│ H            │ b            │",
+                "├──────────────┼──────────────┤",
+                "│ bo it s `c`  │ l (http://x) │",
+                "│ one tab   nl │ y            │",
+                "└──────────────┴──────────────┘",
+            ]
+        );
+        let out = ansi(markdown);
+        assert!(
+            out.contains("\x1b[1mH\x1b[22m") && out.contains("\x1b[1mbo\x1b[22m"),
+            "{out:?}"
+        );
+        assert!(out.contains("\x1b[38;5;14m`c`\x1b[39m"), "{out:?}");
+    }
+
+    #[test]
+    fn a_table_too_wide_for_its_quotation_or_list_is_narrowed_inside_it() {
+        let markdown = "> | name | description |\n> |---|---|\n> | **mdview** | renders `markdown` in a terminal |\n";
+        assert_eq!(
+            narrow(markdown),
+            [
+                "│ ┌────────┬───────┐",
+                "│ │ name   │ desc… │",
+                "│ ├────────┼───────┤",
+                "│ │ mdview │ rend… │",
+                "│ └────────┴───────┘",
+            ]
+        );
+        assert_eq!(
+            lines("- item\n\n  | a |\n  |---|\n  | b |\n")[1..],
+            ["  ┌───┐", "  │ a │", "  ├───┤", "  │ b │", "  └───┘"]
+        );
     }
 
     #[test]
@@ -761,7 +845,7 @@ mod tests {
         assert!(!out.contains("\n\n\n"), "{out:?}");
         let blocks: Vec<usize> = out.trim_end().split("\n\n").map(|b| b.lines().count()).collect();
         // Heading and rule, paragraph, list, quote, list, code, rule, heading, HTML, table, paragraph.
-        assert_eq!(blocks, [2, 1, 4, 1, 1, 3, 1, 2, 1, 1, 1], "{out}");
+        assert_eq!(blocks, [2, 1, 4, 1, 1, 3, 1, 2, 1, 3, 1], "{out}");
     }
 
     #[test]
@@ -930,19 +1014,6 @@ mod tests {
             ["## A heading too", "   long to fit", "────────────────"]
         );
         assert_eq!(narrow("## 漢字"), ["## 漢字", "───────"]);
-    }
-
-    #[test]
-    fn a_long_table_row_wraps_set_in() {
-        assert_eq!(
-            narrow("| name | description |\n|---|---|\n| mdview | renders markdown in a terminal |\n"),
-            [
-                "│ name│ description│",
-                "│ mdview│ renders",
-                "  markdown in a",
-                "  terminal│"
-            ]
-        );
     }
 
     #[test]
