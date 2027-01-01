@@ -119,20 +119,74 @@ fn version_and_help() {
     assert!(
         String::from_utf8(help.stdout)
             .unwrap()
-            .contains("Usage: mdview [OPTIONS] < FILE")
+            .contains("Usage: mdview [OPTIONS] [FILE...]")
     );
 }
 
 #[test]
 fn an_unexpected_argument_is_an_error_rather_than_a_wait_on_stdin() {
-    let out = run(&["README.md"], "");
+    let out = run(&["--nosuch"], "");
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "");
     assert!(
         String::from_utf8(out.stderr)
             .unwrap()
-            .contains("unexpected argument `README.md`")
+            .contains("unexpected argument `--nosuch`")
     );
+}
+
+const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sample.md");
+const README: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/README.md");
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn a_file_named_on_the_command_line_is_shown_like_standard_input() {
+    let piped = printed(&[], &[]);
+    let named = run(&[FIXTURE], "");
+    assert!(named.status.success(), "{named:?}");
+    assert_eq!(stdout(&named), piped);
+    // `-` is standard input, which is not read when only files are named.
+    assert_eq!(stdout(&run(&["-"], SAMPLE)), piped);
+    assert_eq!(stdout(&run(&[FIXTURE], "# ignored")), piped);
+}
+
+#[test]
+fn several_inputs_are_printed_in_order_under_their_names() {
+    let out = run(&[FIXTURE, "-", README], "from the pipe");
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    let sample = printed(&[], &[]);
+    let start =
+        format!("==> {FIXTURE} <==\n{sample}\n==> standard input <==\nfrom the pipe\n\n==> {README} <==\n# MDVIEW\n");
+    assert!(text.starts_with(&start), "{text}");
+    assert!(!text.contains('\x1b'), "{text:?}");
+}
+
+#[test]
+fn a_missing_file_or_a_directory_is_reported_and_the_rest_shown() {
+    let directory = env!("CARGO_MANIFEST_DIR");
+    for (bad, reason) in [("no-such-file.md", "No such file"), (directory, "is a directory")] {
+        let alone = run(&[bad], "");
+        assert_eq!(alone.status.code(), Some(1), "{alone:?}");
+        assert_eq!(stdout(&alone), "");
+        let error = stderr(&alone);
+        assert!(
+            error.starts_with(&format!("mdview: {bad}: ")) && error.contains(reason),
+            "{error}"
+        );
+
+        let among = run(&[bad, FIXTURE], "");
+        assert_eq!(among.status.code(), Some(1), "{among:?}");
+        assert!(stdout(&among).contains("# WELCOME TO MDVIEW"), "{among:?}");
+        assert!(stderr(&among).contains(reason), "{among:?}");
+    }
 }
 
 /// The markdown arrives on stdin, so the pager has to take its keys from the terminal instead.

@@ -5,14 +5,17 @@
 //! [`USAGE`].
 
 use crate::render;
+use crate::source;
 use crate::theme::Theme;
 use std::ffi::OsString;
 
 pub(crate) const USAGE: &str = "\
-Terminal markdown renderer and pager. Reads markdown from standard input.
+Terminal markdown renderer and pager.
 
-Usage: mdview [OPTIONS] < FILE
+Usage: mdview [OPTIONS] [FILE...]
        COMMAND | mdview [OPTIONS]
+
+With no FILE, or for a FILE of -, reads standard input. -- ends the options.
 
 In a terminal it opens a pager: j/k, arrows, PgUp/PgDn, Home/End scroll; q quits.
 When standard output is not a terminal, the rendered text is printed instead.
@@ -49,12 +52,13 @@ impl When {
     }
 }
 
-/// The flags given for viewing a document.
+/// The files and flags given for viewing documents.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Args {
     color: When,
     links: When,
     theme: Option<Theme>,
+    files: Vec<OsString>,
 }
 
 /// What the command line asks for.
@@ -100,6 +104,15 @@ impl Environment {
 }
 
 impl Args {
+    /// What to read, in order: the files named, or else standard input.
+    pub(crate) fn inputs(&self) -> Vec<OsString> {
+        if self.files.is_empty() {
+            vec![source::STDIN.into()]
+        } else {
+            self.files.clone()
+        }
+    }
+
     /// How to render for `width` columns, or what is wrong with the environment.
     pub(crate) fn options(&self, env: &Environment, width: usize) -> Result<render::Options, String> {
         let color = match self.color {
@@ -135,7 +148,17 @@ impl Args {
 pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut parsed = Args::default();
     let mut args = args.into_iter();
+    let mut files_only = false;
     while let Some(arg) = args.next() {
+        // A lone `-` is standard input, and a file name need not be UTF-8.
+        if files_only || arg.len() < 2 || !arg.as_encoded_bytes().starts_with(b"-") {
+            parsed.files.push(arg);
+            continue;
+        }
+        if arg == "--" {
+            files_only = true;
+            continue;
+        }
         let unexpected = || format!("unexpected argument `{}`", arg.display());
         let text = arg.to_str().ok_or_else(unexpected)?;
         let (flag, inline) = match text.split_once('=') {
@@ -274,6 +297,15 @@ mod tests {
     }
 
     #[test]
+    fn everything_else_names_a_file() {
+        let inputs = |args| view(args).inputs();
+        assert_eq!(inputs(&[]), ["-"]);
+        assert_eq!(inputs(&["a.md", "--color=never", "-", "b.md"]), ["a.md", "-", "b.md"]);
+        assert_eq!(inputs(&["--theme", "light", "a=b"]), ["a=b"]);
+        assert_eq!(inputs(&["--", "-x", "--help", "--"]), ["-x", "--help", "--"]);
+    }
+
+    #[test]
     fn mistakes_are_explained() {
         for (args, message) in [
             (&["--color"][..], "--color needs a value"),
@@ -282,7 +314,7 @@ mod tests {
             (&["--colour=never"], "unexpected argument `--colour=never`"),
             (&["--theme=blue"], "not `blue`"),
             (&["--help=me"], "unexpected argument"),
-            (&["README.md"], "unexpected argument `README.md`"),
+            (&["-x"], "unexpected argument `-x`"),
         ] {
             let error = command(args).unwrap_err();
             assert!(error.contains(message), "{args:?}: {error}");

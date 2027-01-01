@@ -1,10 +1,10 @@
 # mdview
 
-A terminal markdown renderer and pager: pipe markdown to it and read it with colours, syntax-highlighted code
-and Unicode decorations.
+A terminal markdown renderer and pager: give it markdown files, or pipe markdown to it, and read it with colours,
+syntax-highlighted code and Unicode decorations.
 
 ```sh
-mdview < README.md
+mdview README.md
 ```
 
 ## Install
@@ -39,15 +39,28 @@ cargo install --locked --path tools/mdview
 
 ## Usage
 
-Markdown is read from standard input; there is no file argument.
-
 ```sh
-mdview < README.md
-cat README.md | mdview
-mdview --theme=light < README.md
-mdview < README.md > out.txt                    # not a terminal: print plain text, no pager
-mdview --color=always < README.md | less -R     # keep the colours through a pipe
+mdview README.md                                # a file
+mdview README.md CONTRIBUTING.md                # several: :n and :p move between them
+cat README.md | mdview                          # standard input
+curl -sL URL | mdview intro.md - outro.md       # - is standard input, among files
+mdview --theme=light README.md
+mdview README.md > out.txt                      # not a terminal: print plain text, no pager
+mdview --color=always README.md | less -R       # keep the colours through a pipe
 ```
+
+### Files
+
+Files are opened for reading only. With no file, or for `-`, mdview reads standard input; `--` ends the options, for a
+file whose name starts with `-`.
+
+Like `cat`, a file that can't be read (missing, no permission, a directory, not UTF-8) is reported on standard error by
+name, the others are still shown, and the exit status is 1. If none can be read, nothing is shown. The pager also puts
+the first such complaint in its status bar.
+
+With several inputs the pager shows one at a time, names it in the status bar as `name (2/3)`, and remembers your place
+in each. Printed output (a pipe, say) has them all in order, each under a `==> name <==` line, as `head` does. A single
+input has no such line.
 
 Printed text is wrapped to the terminal's width, or to 80 columns if there is no terminal at all.
 

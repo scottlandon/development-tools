@@ -29,6 +29,11 @@ fn clean(text: &str, lines: bool) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// A file's name, made safe to print: anything may be in one.
+pub(crate) fn name(name: &std::ffi::OsStr) -> String {
+    clean(&name.to_string_lossy(), false).into_owned()
+}
+
 fn cow(text: CowStr<'_>, lines: bool) -> CowStr<'_> {
     match clean(&text, lines) {
         Cow::Borrowed(_) => text,

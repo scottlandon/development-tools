@@ -32,6 +32,22 @@ pub(crate) struct Options {
     pub(crate) width: usize,
 }
 
+/// A document laid out as lines, for the pager.
+#[derive(Default)]
+pub(crate) struct Rendered {
+    /// Each one sets up its own styling, so any of them can be drawn alone.
+    pub(crate) lines: Vec<String>,
+}
+
+/// [`render`] into memory.
+pub(crate) fn render_lines(markdown: &str, options: &Options) -> io::Result<Rendered> {
+    let mut out = Vec::new();
+    render(markdown, options, &mut out)?;
+    Ok(Rendered {
+        lines: String::from_utf8_lossy(&out).lines().map(str::to_owned).collect(),
+    })
+}
+
 /// Renders `markdown` to `out` as text laid out for `options.width` columns: prose is wrapped,
 /// rules and borders are sized to fit, and code is left as it is.
 pub(crate) fn render(markdown: &str, options: &Options, out: &mut impl Write) -> io::Result<()> {
@@ -733,7 +749,12 @@ impl Renderer {
 fn is_line_break(html: &str) -> bool {
     html.strip_prefix('<')
         .and_then(|h| h.strip_suffix('>'))
-        .is_some_and(|tag| tag.strip_suffix('/').unwrap_or(tag).trim_end().eq_ignore_ascii_case("br"))
+        .is_some_and(|tag| {
+            tag.strip_suffix('/')
+                .unwrap_or(tag)
+                .trim_end()
+                .eq_ignore_ascii_case("br")
+        })
 }
 
 /// `url` as it goes in a hyperlink, or nothing if it shouldn't be clickable.

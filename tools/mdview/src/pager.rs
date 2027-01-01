@@ -1,13 +1,15 @@
 //! The full-screen pager over rendered lines, laid out again when the terminal changes width.
 
+use crate::render::Rendered;
+use crate::source::Document;
 use crate::wrap::truncate;
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crossterm::execute;
 use crossterm::style::{Attribute, SetAttribute};
 use crossterm::terminal::{
     self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use crossterm::{execute, queue};
 use std::io::{self, Write};
 use std::ops::ControlFlow;
 
@@ -35,34 +37,77 @@ enum Mode {
     Command,
 }
 
-/// Renders the document as lines for a terminal of the given width.
-type Layout = Box<dyn Fn(usize) -> io::Result<Vec<String>>>;
+/// Renders a document as lines for a terminal of the given width.
+type Layout = Box<dyn Fn(&str, usize) -> io::Result<Rendered>>;
+
+/// Where the view was in a document that is not on screen.
+#[derive(Clone, Copy, Default)]
+struct Place {
+    scroll: usize,
+    /// How many lines it had then.
+    lines: usize,
+    at_end: bool,
+}
+
+impl Place {
+    /// The same place in a layout of `lines` lines: the same fraction of the way through, or the
+    /// end if that's where it was.
+    fn scroll_in(self, lines: usize) -> usize {
+        if self.at_end {
+            usize::MAX
+        } else {
+            (self.scroll * lines + self.lines / 2) / self.lines.max(1)
+        }
+    }
+}
 
 pub(crate) struct Pager {
     layout: Layout,
-    lines: Vec<String>,
+    /// Never empty.
+    documents: Vec<Document>,
+    /// The one on screen.
+    current: usize,
+    /// One for each document.
+    places: Vec<Place>,
+    view: Rendered,
     term_width: u16,
     scroll: usize,
     term_height: u16,
     mode: Mode,
     cmd_buf: String,
+    /// Shown in the status bar until the next key press.
+    message: Option<String>,
 }
 
 impl Pager {
     pub(crate) fn new(
         term_width: u16,
         term_height: u16,
-        layout: impl Fn(usize) -> io::Result<Vec<String>> + 'static,
+        documents: Vec<Document>,
+        layout: impl Fn(&str, usize) -> io::Result<Rendered> + 'static,
     ) -> io::Result<Self> {
+        let view = match documents.first() {
+            Some(document) => layout(&document.text, usize::from(term_width))?,
+            None => Rendered::default(),
+        };
         Ok(Pager {
-            lines: layout(usize::from(term_width))?,
+            view,
             layout: Box::new(layout),
+            places: vec![Place::default(); documents.len()],
+            documents,
+            current: 0,
             term_width,
             scroll: 0,
             term_height,
             mode: Mode::Normal,
             cmd_buf: String::new(),
+            message: None,
         })
+    }
+
+    /// Puts `message` in the status bar until a key is pressed.
+    pub(crate) fn notify(&mut self, message: String) {
+        self.message = Some(message);
     }
 
     pub(crate) fn run(mut self) -> io::Result<()> {
@@ -95,22 +140,63 @@ impl Pager {
     /// Takes on a new terminal size. A new width means new lines, so the view stays the same
     /// fraction of the way through the document, or at its end if that's where it was.
     fn resize(&mut self, width: u16, height: u16) -> io::Result<()> {
-        let at_end = self.scroll > 0 && self.scroll >= self.max_scroll();
+        let place = self.place();
         self.term_height = height;
         // Some pseudo-terminals report no width at all; keep the old layout then.
         if width == self.term_width || width == 0 {
             return Ok(());
         }
-        let old_len = self.lines.len().max(1);
-        self.lines = (self.layout)(usize::from(width))?;
         self.term_width = width;
-        let scroll = if at_end {
-            usize::MAX
-        } else {
-            (self.scroll * self.lines.len() + old_len / 2) / old_len
-        };
-        self.scroll = scroll.min(self.max_scroll());
+        self.relayout()?;
+        self.scroll = place.scroll_in(self.view.lines.len()).min(self.max_scroll());
         Ok(())
+    }
+
+    /// Lays the current document out again.
+    fn relayout(&mut self) -> io::Result<()> {
+        if let Some(document) = self.documents.get(self.current) {
+            self.view = (self.layout)(&document.text, usize::from(self.term_width))?;
+        }
+        Ok(())
+    }
+
+    fn place(&self) -> Place {
+        Place {
+            scroll: self.scroll,
+            lines: self.view.lines.len(),
+            at_end: self.scroll > 0 && self.scroll >= self.max_scroll(),
+        }
+    }
+
+    /// Puts another document on screen, where it was last left.
+    fn switch_to(&mut self, index: usize) {
+        let left = self.place();
+        if let Some(place) = self.places.get_mut(self.current) {
+            *place = left;
+        }
+        let previous = std::mem::replace(&mut self.current, index);
+        if let Err(e) = self.relayout() {
+            self.current = previous;
+            self.notify(format!("cannot show that file: {e}"));
+            return;
+        }
+        let place = self.places.get(index).copied().unwrap_or_default();
+        self.scroll = place.scroll_in(self.view.lines.len()).min(self.max_scroll());
+    }
+
+    fn next_document(&mut self) {
+        if self.current + 1 < self.documents.len() {
+            self.switch_to(self.current + 1);
+        } else {
+            self.notify("no next file".to_string());
+        }
+    }
+
+    fn previous_document(&mut self) {
+        match self.current.checked_sub(1) {
+            Some(index) => self.switch_to(index),
+            None => self.notify("no previous file".to_string()),
+        }
     }
 
     /// Applies one key press; `Break` means quit.
@@ -126,7 +212,16 @@ impl Pager {
         } else {
             key.code
         };
+        self.message = None;
 
+        match self.mode {
+            Mode::Normal => self.normal_key(code),
+            Mode::Command => self.command_key(code),
+        }
+    }
+
+    /// The keys that move through the document whatever is being done.
+    fn movement_key(&mut self, code: KeyCode) {
         match code {
             KeyCode::Up => self.scroll_up(1),
             KeyCode::Down => self.scroll_down(1),
@@ -134,34 +229,49 @@ impl Pager {
             KeyCode::PageDown => self.scroll_down(self.content_rows()),
             KeyCode::Home => self.scroll = 0,
             KeyCode::End => self.scroll = self.max_scroll(),
-            _ => match self.mode {
-                Mode::Normal => match code {
-                    KeyCode::Char(';') => self.mode = Mode::Command,
-                    KeyCode::Char('q') => return ControlFlow::Break(()),
-                    KeyCode::Char('j') => self.scroll_down(1),
-                    KeyCode::Char('k') => self.scroll_up(1),
-                    _ => {}
-                },
-                Mode::Command => match code {
-                    KeyCode::Char(c) => self.cmd_buf.push(c),
-                    KeyCode::Backspace => {
-                        self.cmd_buf.pop();
-                    }
-                    KeyCode::Enter => {
-                        let cmd = self.cmd_buf.trim().to_string();
-                        self.mode = Mode::Normal;
-                        self.cmd_buf.clear();
-                        if cmd == "q" || cmd == "quit" {
-                            return ControlFlow::Break(());
-                        }
-                    }
-                    KeyCode::Esc => {
-                        self.mode = Mode::Normal;
-                        self.cmd_buf.clear();
-                    }
-                    _ => {}
-                },
-            },
+            _ => {}
+        }
+    }
+
+    fn normal_key(&mut self, code: KeyCode) -> ControlFlow<()> {
+        match code {
+            KeyCode::Char(';' | ':') => self.mode = Mode::Command,
+            KeyCode::Char('q') => return ControlFlow::Break(()),
+            KeyCode::Char('j') => self.scroll_down(1),
+            KeyCode::Char('k') => self.scroll_up(1),
+            _ => self.movement_key(code),
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn command_key(&mut self, code: KeyCode) -> ControlFlow<()> {
+        match code {
+            KeyCode::Char(c) => self.cmd_buf.push(c),
+            KeyCode::Backspace => {
+                self.cmd_buf.pop();
+            }
+            KeyCode::Enter => {
+                let cmd = self.cmd_buf.trim().to_string();
+                self.mode = Mode::Normal;
+                self.cmd_buf.clear();
+                return self.run_command(&cmd);
+            }
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                self.cmd_buf.clear();
+            }
+            _ => self.movement_key(code),
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn run_command(&mut self, command: &str) -> ControlFlow<()> {
+        match command {
+            "q" | "quit" => return ControlFlow::Break(()),
+            "n" => self.next_document(),
+            "p" => self.previous_document(),
+            "" => {}
+            _ => self.notify(format!("unknown command: {command}")),
         }
         ControlFlow::Continue(())
     }
@@ -176,7 +286,7 @@ impl Pager {
     }
 
     fn max_scroll(&self) -> usize {
-        self.lines.len().saturating_sub(self.content_rows())
+        self.view.lines.len().saturating_sub(self.content_rows())
     }
 
     fn scroll_up(&mut self, rows: usize) {
@@ -193,28 +303,48 @@ impl Pager {
         // the last row, scroll the screen. Only code and the status bar can be that long.
         let width = usize::from(self.term_width);
         for row in 0..self.bar_row() {
-            execute!(out, MoveTo(0, row), Clear(ClearType::CurrentLine))?;
-            if let Some(line) = self.lines.get(self.scroll + usize::from(row)) {
+            queue!(out, MoveTo(0, row), Clear(ClearType::CurrentLine))?;
+            if let Some(line) = self.view.lines.get(self.scroll + usize::from(row)) {
                 write!(out, "\x1b[0m{}", truncate(line, width))?;
             }
         }
 
-        execute!(out, MoveTo(0, self.bar_row()), Clear(ClearType::CurrentLine))?;
-        execute!(out, SetAttribute(Attribute::Reverse))?;
-        let bar = match self.mode {
-            Mode::Command => format!(":{}", self.cmd_buf),
-            Mode::Normal => {
-                let end = (self.scroll + self.content_rows()).min(self.lines.len());
-                let pct = (end * 100).checked_div(self.lines.len()).unwrap_or(100);
-                format!(
-                    " mdview  {end}/{total}  {pct}%  ; to enter command",
-                    total = self.lines.len()
-                )
-            }
-        };
-        write!(out, "{}", truncate(&bar, width))?;
-        execute!(out, SetAttribute(Attribute::Reset))?;
+        queue!(out, MoveTo(0, self.bar_row()), Clear(ClearType::CurrentLine))?;
+        queue!(out, SetAttribute(Attribute::Reverse))?;
+        write!(out, "{}", truncate(&self.status(), width))?;
+        queue!(out, SetAttribute(Attribute::Reset))?;
         out.flush()
+    }
+
+    /// What the status bar says.
+    fn status(&self) -> String {
+        if let Mode::Command = self.mode {
+            return format!(":{}", self.cmd_buf);
+        }
+        if let Some(message) = &self.message {
+            return format!(" {message}");
+        }
+        let total = self.view.lines.len();
+        let end = (self.scroll + self.content_rows()).min(total);
+        let pct = (end * 100).checked_div(total).unwrap_or(100);
+        format!(
+            " mdview  {}{end}/{total}  {pct}%  ; to enter command",
+            self.file_label()
+        )
+    }
+
+    /// The name of the file on screen, and which one it is if there are several.
+    fn file_label(&self) -> String {
+        let Some(document) = self.documents.get(self.current) else {
+            return String::new();
+        };
+        if self.documents.len() > 1 {
+            format!("{} ({}/{})  ", document.name, self.current + 1, self.documents.len())
+        } else if document.path.is_some() {
+            format!("{}  ", document.name)
+        } else {
+            String::new()
+        }
     }
 }
 
@@ -222,15 +352,49 @@ impl Pager {
 mod tests {
     use super::*;
 
+    /// A document from standard input.
+    fn piped(text: &str) -> Document {
+        Document {
+            name: "standard input".to_string(),
+            text: text.to_string(),
+            path: None,
+        }
+    }
+
+    fn file(name: &str, text: &str) -> Document {
+        Document {
+            name: name.to_string(),
+            path: Some(name.into()),
+            ..piped(text)
+        }
+    }
+
+    fn rendered(lines: Vec<String>) -> Rendered {
+        Rendered { lines }
+    }
+
+    /// A pager whose layout is the text's own lines.
+    fn showing(height: u16, documents: Vec<Document>) -> Pager {
+        Pager::new(80, height, documents, |text, _| {
+            Ok(rendered(text.lines().map(str::to_owned).collect()))
+        })
+        .unwrap()
+    }
+
+    fn numbered(prefix: &str, count: usize) -> String {
+        let lines: Vec<String> = (0..count).map(|n| format!("{prefix}{n}")).collect();
+        lines.join("\n")
+    }
+
     /// Ten lines in a five-row terminal: four rows of content and the status bar.
     fn pager() -> Pager {
-        Pager::new(80, 5, |_| Ok((0..10).map(|n| format!("line{n}")).collect())).unwrap()
+        showing(5, vec![piped(&numbered("line", 10))])
     }
 
     /// A pager over 600 columns of text, so that the number of lines depends on the width.
     fn reflowing(width: u16) -> Pager {
-        Pager::new(width, 5, |width| {
-            Ok((0..600 / width).map(|n| format!("{n:->width$}")).collect())
+        Pager::new(width, 5, vec![piped("")], |_, width| {
+            Ok(rendered((0..600 / width).map(|n| format!("{n:->width$}")).collect()))
         })
         .unwrap()
     }
@@ -339,7 +503,7 @@ mod tests {
 
     #[test]
     fn an_empty_document_is_at_one_hundred_percent() {
-        let empty = Pager::new(80, 5, |_| Ok(Vec::new())).unwrap();
+        let empty = showing(5, vec![piped("")]);
         assert!(screen(&empty).contains("0/0  100%"));
     }
 
@@ -350,12 +514,12 @@ mod tests {
             let _ = press(&mut p, KeyCode::Down);
         }
         p.resize(10, 5).unwrap();
-        assert_eq!((p.lines.len(), p.scroll), (60, 30));
+        assert_eq!((p.view.lines.len(), p.scroll), (60, 30));
         p.resize(30, 5).unwrap();
-        assert_eq!((p.lines.len(), p.scroll), (20, 10));
+        assert_eq!((p.view.lines.len(), p.scroll), (20, 10));
         let _ = press(&mut p, KeyCode::Home);
         p.resize(20, 5).unwrap();
-        assert_eq!((p.lines.len(), p.scroll), (30, 0));
+        assert_eq!((p.view.lines.len(), p.scroll), (30, 0));
     }
 
     #[test]
@@ -373,16 +537,73 @@ mod tests {
         let mut p = reflowing(20);
         p.resize(0, 9).unwrap();
         p.resize(20, 9).unwrap();
-        assert_eq!((p.term_width, p.term_height, p.lines.len()), (20, 9, 30));
+        assert_eq!((p.term_width, p.term_height, p.view.lines.len()), (20, 9, 30));
     }
 
     #[test]
     fn lines_wider_than_the_terminal_are_cut_with_a_marker() {
-        let p = Pager::new(8, 3, |_| Ok(vec!["0123456789".to_string()])).unwrap();
+        let mut p = showing(3, vec![piped("0123456789")]);
+        p.term_width = 8;
         let shown = screen(&p);
         assert!(shown.contains("0123456\x1b[0m\x1b[7m›"), "{shown:?}");
         assert!(!shown.contains("01234567"), "{shown:?}");
         // The status bar too.
         assert!(shown.contains(" mdview\x1b[0m\x1b[7m›"), "{shown:?}");
+    }
+
+    #[test]
+    fn n_and_p_move_between_files_and_keep_each_place() {
+        let mut p = showing(
+            5,
+            vec![file("a.md", &numbered("a", 10)), file("b.md", &numbered("b", 10))],
+        );
+        let command = |p: &mut Pager, command: &str| {
+            type_in(p, ":");
+            type_in(p, command);
+            assert!(press(p, KeyCode::Enter).is_continue());
+        };
+        assert!(screen(&p).contains(" mdview  a.md (1/2)  4/10"), "{:?}", screen(&p));
+        let _ = press(&mut p, KeyCode::Down);
+        command(&mut p, "n");
+        assert!(screen(&p).contains("b.md (2/2)  4/10"), "{:?}", screen(&p));
+        assert!(screen(&p).contains("b0") && !screen(&p).contains("a1"));
+        let _ = press(&mut p, KeyCode::End);
+        command(&mut p, "p");
+        assert_eq!((p.current, p.scroll), (0, 1));
+        command(&mut p, "n");
+        assert_eq!((p.current, p.scroll), (1, 6));
+    }
+
+    #[test]
+    fn there_is_nothing_before_the_first_file_or_after_the_last() {
+        let mut p = showing(5, vec![file("a.md", "a"), file("b.md", "b")]);
+        type_in(&mut p, ":p");
+        let _ = press(&mut p, KeyCode::Enter);
+        assert!(screen(&p).contains("no previous file"));
+        // The message lasts until the next key.
+        let _ = press(&mut p, KeyCode::Down);
+        assert!(screen(&p).contains("a.md (1/2)"));
+        for _ in 0..2 {
+            type_in(&mut p, ":n");
+            let _ = press(&mut p, KeyCode::Enter);
+        }
+        assert!(screen(&p).contains("no next file"));
+        assert_eq!(p.current, 1);
+    }
+
+    #[test]
+    fn a_single_file_is_named_and_standard_input_is_not() {
+        assert!(screen(&showing(5, vec![file("a.md", "x")])).contains(" mdview  a.md  1/1"));
+        assert!(screen(&showing(5, vec![piped("x")])).contains(" mdview  1/1"));
+    }
+
+    #[test]
+    fn an_unknown_command_and_a_notice_show_in_the_status_bar() {
+        let mut p = pager();
+        p.notify("b.md: No such file".to_string());
+        assert!(screen(&p).contains("b.md: No such file"));
+        type_in(&mut p, ":wq");
+        assert!(press(&mut p, KeyCode::Enter).is_continue());
+        assert!(screen(&p).contains("unknown command: wq"));
     }
 }

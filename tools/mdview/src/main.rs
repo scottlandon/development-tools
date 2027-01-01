@@ -1,17 +1,19 @@
-//! mdview: a terminal markdown renderer and pager. Markdown comes in on stdin.
+//! mdview: a terminal markdown renderer and pager, for files or standard input.
 
 mod args;
 mod pager;
 mod render;
 mod sanitize;
+mod source;
 mod table;
 mod theme;
 mod wrap;
 
-use args::{Command, Environment, USAGE};
+use args::{Args, Command, Environment, USAGE};
 use crossterm::terminal;
 use pager::Pager;
-use std::io::{self, IsTerminal, Read, Write};
+use source::Document;
+use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -19,21 +21,27 @@ fn main() -> ExitCode {
         Ok(Command::View(args)) => {
             let env = Environment::new(io::stdout().is_terminal(), |name| std::env::var_os(name));
             // The width isn't known yet; this is to complain before waiting on standard input.
-            match args.options(&env, 80) {
-                Ok(options) => run(options),
-                Err(message) => return usage_error(&message),
-            }
+            return match args.options(&env, 80) {
+                Ok(options) => view(&args, options),
+                Err(message) => usage_error(&message),
+            };
         }
         Ok(Command::Help) => io::stdout().write_all(USAGE.as_bytes()),
         Ok(Command::Version) => writeln!(io::stdout(), "mdview {}", env!("CARGO_PKG_VERSION")),
         Err(message) => return usage_error(&message),
     };
+    exit_code(result, true)
+}
+
+/// Success, unless something went wrong. A reader that stops listening is not a mistake.
+fn exit_code(result: io::Result<()>, all_read: bool) -> ExitCode {
     match result {
         Err(e) if e.kind() != io::ErrorKind::BrokenPipe => {
             eprintln!("Error: {e}");
             ExitCode::FAILURE
         }
-        _ => ExitCode::SUCCESS,
+        _ if all_read => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
     }
 }
 
@@ -42,12 +50,32 @@ fn usage_error(message: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
-/// Shows the markdown on standard input, laid out for the terminal's width rather than the one in
-/// `options`.
-fn run(options: render::Options) -> io::Result<()> {
-    let mut input = String::new();
-    io::stdin().read_to_string(&mut input)?;
+/// Reads every input and shows those that could be read. Like `cat`, one that can't be is reported
+/// and passed over, and the exit status says so at the end.
+fn view(args: &Args, options: render::Options) -> ExitCode {
+    let inputs = args.inputs();
+    let mut documents = Vec::new();
+    let mut failures = Vec::new();
+    for input in &inputs {
+        match source::load(input) {
+            Ok(document) => documents.push(document),
+            Err(message) => {
+                eprintln!("mdview: {message}");
+                failures.push(message);
+            }
+        }
+    }
+    let all_read = failures.is_empty();
+    if documents.is_empty() {
+        return ExitCode::FAILURE;
+    }
+    // The pager hides what was just printed, so it repeats the first complaint.
+    let notice = failures.into_iter().next();
+    exit_code(show(documents, inputs.len() > 1, notice, options), all_read)
+}
 
+/// Shows the documents, laid out for the terminal's width rather than the one in `options`.
+fn show(documents: Vec<Document>, several: bool, notice: Option<String>, options: render::Options) -> io::Result<()> {
     // Some pseudo-terminals report a size of zero, which is as good as not knowing it.
     let (term_width, term_height) = terminal::size()
         .ok()
@@ -60,16 +88,32 @@ fn run(options: render::Options) -> io::Result<()> {
 
     // When piped, stream directly without the pager
     if !io::stdout().is_terminal() {
-        let stdout = io::stdout();
-        let mut out = stdout.lock();
-        return render::render(&input, &options, &mut out);
+        return print(&documents, several, &options, &mut io::stdout().lock());
     }
 
-    let layout = move |width| {
-        let mut buf: Vec<u8> = Vec::new();
-        render::render(&input, &render::Options { width, ..options }, &mut buf)?;
-        Ok(String::from_utf8_lossy(&buf).lines().map(str::to_owned).collect())
-    };
+    let layout = move |markdown: &str, width| render::render_lines(markdown, &render::Options { width, ..options });
+    let mut pager = Pager::new(term_width, term_height, documents, layout)?;
+    if let Some(notice) = notice {
+        pager.notify(notice);
+    }
+    pager.run()
+}
 
-    Pager::new(term_width, term_height, layout)?.run()
+/// Writes the documents one after another, each under its name when there are several inputs.
+fn print(documents: &[Document], several: bool, options: &render::Options, out: &mut impl Write) -> io::Result<()> {
+    let (on, off) = if options.color {
+        (format!("\x1b[{}m", options.theme.palette().muted), "\x1b[0m")
+    } else {
+        (String::new(), "")
+    };
+    for (i, document) in documents.iter().enumerate() {
+        if several {
+            if i > 0 {
+                writeln!(out)?;
+            }
+            writeln!(out, "{on}==> {} <=={off}", document.name)?;
+        }
+        render::render(&document.text, options, out)?;
+    }
+    Ok(())
 }
