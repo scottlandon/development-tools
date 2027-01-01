@@ -9,7 +9,9 @@
 //! up after a tenth of a second (`VMIN` 0, `VTIME` 1), and is put back as it was found.
 
 use crate::theme::Theme;
-use std::io::{ErrorKind, Read};
+use rustix::termios::{self, LocalModes, OptionalActions, SpecialCodeIndex, Termios};
+use std::fs::File;
+use std::io::{ErrorKind, Read, Write};
 use std::time::{Duration, Instant};
 
 /// A colour, each part from 0 to 1.
@@ -137,18 +139,15 @@ fn read_reply(mut tty: impl Read, timeout: Duration) -> Result<Vec<u8>, Interrup
 
 /// Asks the controlling terminal for its background colour. `None` if it can't or shouldn't be asked,
 /// or doesn't say. Standard input and output aren't touched, as either may be a pipe.
-#[cfg(unix)]
 pub(crate) fn query() -> Result<Option<Rgb>, Interrupted> {
-    use std::io::Write;
-
-    let Ok(tty) = std::fs::File::options().read(true).write(true).open("/dev/tty") else {
+    let Ok(tty) = File::options().read(true).write(true).open("/dev/tty") else {
         return Ok(None);
     };
     // A job in the background would be stopped for touching the terminal.
-    if !rustix::termios::tcgetpgrp(&tty).is_ok_and(|group| group == rustix::process::getpgrp()) {
+    if !termios::tcgetpgrp(&tty).is_ok_and(|group| group == rustix::process::getpgrp()) {
         return Ok(None);
     }
-    let Ok(_restore) = unix::Quiet::new(&tty) else {
+    let Ok(_restore) = Quiet::new(&tty) else {
         return Ok(None);
     };
     // Keys typed ahead are meant for the pager or the shell, and reading through them to the answer
@@ -162,44 +161,33 @@ pub(crate) fn query() -> Result<Option<Rgb>, Interrupted> {
     Ok(parse_reply(&read_reply(&tty, TIMEOUT)?))
 }
 
-#[cfg(not(unix))]
-pub(crate) fn query() -> Result<Option<Rgb>, Interrupted> {
-    Ok(None)
+/// Holds the terminal in a mode for hearing its answers: input comes at once and unechoed, and a
+/// read gives up after a tenth of a second. Dropping it restores the mode it was found in.
+struct Quiet<'a> {
+    tty: &'a File,
+    found: Termios,
 }
 
-#[cfg(unix)]
-mod unix {
-    use rustix::termios::{LocalModes, OptionalActions, SpecialCodeIndex, Termios, tcgetattr, tcsetattr};
-    use std::fs::File;
-
-    /// Holds the terminal in a mode for hearing its answers: input comes at once and unechoed, and a
-    /// read gives up after a tenth of a second. Dropping it restores the mode it was found in.
-    pub(super) struct Quiet<'a> {
-        tty: &'a File,
-        found: Termios,
+impl<'a> Quiet<'a> {
+    fn new(tty: &'a File) -> rustix::io::Result<Self> {
+        let found = termios::tcgetattr(tty)?;
+        let mut quiet = found.clone();
+        // Without ISIG, Ctrl-C can't kill mdview and leave the terminal like this.
+        quiet
+            .local_modes
+            .remove(LocalModes::ICANON | LocalModes::ECHO | LocalModes::ISIG);
+        quiet.special_codes[SpecialCodeIndex::VMIN] = 0;
+        quiet.special_codes[SpecialCodeIndex::VTIME] = 1;
+        // `Now` rather than `Flush`, which would throw away what has been typed.
+        termios::tcsetattr(tty, OptionalActions::Now, &quiet)?;
+        Ok(Quiet { tty, found })
     }
+}
 
-    impl<'a> Quiet<'a> {
-        pub(super) fn new(tty: &'a File) -> rustix::io::Result<Self> {
-            let found = tcgetattr(tty)?;
-            let mut quiet = found.clone();
-            // Without ISIG, Ctrl-C can't kill mdview and leave the terminal like this.
-            quiet
-                .local_modes
-                .remove(LocalModes::ICANON | LocalModes::ECHO | LocalModes::ISIG);
-            quiet.special_codes[SpecialCodeIndex::VMIN] = 0;
-            quiet.special_codes[SpecialCodeIndex::VTIME] = 1;
-            // `Now` rather than `Flush`, which would throw away what has been typed.
-            tcsetattr(tty, OptionalActions::Now, &quiet)?;
-            Ok(Quiet { tty, found })
-        }
-    }
-
-    impl Drop for Quiet<'_> {
-        fn drop(&mut self) {
-            // Nothing could be done about a failure.
-            _ = tcsetattr(self.tty, OptionalActions::Now, &self.found);
-        }
+impl Drop for Quiet<'_> {
+    fn drop(&mut self) {
+        // Nothing could be done about a failure.
+        _ = termios::tcsetattr(self.tty, OptionalActions::Now, &self.found);
     }
 }
 

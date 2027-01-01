@@ -11,6 +11,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const RESET: &str = "\x1b[0m";
+const REVERSE: &str = "\x1b[7m";
 const TAB_STOP: usize = 8;
 
 #[derive(Clone, Copy)]
@@ -302,7 +303,7 @@ impl<W: Write> Wrapper<W> {
     }
 
     /// Whether nothing visible has been written to the current line.
-    pub(crate) fn at_line_start(&self) -> bool {
+    fn at_line_start(&self) -> bool {
         tokens(&String::from_utf8_lossy(&self.line))
             .iter()
             .all(|t| matches!(t, Token::Escape(_)))
@@ -534,35 +535,39 @@ fn columns(token: Token, col: usize) -> usize {
     }
 }
 
-/// `text` cut to `width` columns if it is wider, ending in `…`, with any style it leaves open closed.
-pub(crate) fn clip(text: &str, width: usize) -> Cow<'_, str> {
-    if visible_width(text) <= width {
-        return Cow::Borrowed(text);
-    }
+/// The start of `text`, as much as leaves the last of `width` columns free for a mark, and the
+/// style in force where it stops. Nothing at all if `width` is zero.
+fn head(text: &str, width: usize) -> (String, Style) {
     let mut out = String::new();
-    if width == 0 {
-        return Cow::Owned(out);
-    }
     let mut style = Style::default();
     let mut col = 0;
     for token in tokens(text) {
+        let token_width = columns(token, col);
+        if col + token_width >= width {
+            break;
+        }
+        col += token_width;
         match token {
             Token::Escape(escape) => {
                 out.push_str(escape);
                 style.apply(escape);
             }
-            Token::Space(s) | Token::Glyph(s, _) => {
-                // One column is kept for the marker.
-                if col + columns(token, col) >= width {
-                    break;
-                }
-                col += columns(token, col);
-                out.push_str(s);
-            }
+            Token::Space(s) | Token::Glyph(s, _) => out.push_str(s),
         }
     }
-    out.push('…');
-    style.close(&mut out);
+    (out, style)
+}
+
+/// `text` cut to `width` columns if it is wider, ending in `…`, with any style it leaves open closed.
+pub(crate) fn clip(text: &str, width: usize) -> Cow<'_, str> {
+    if visible_width(text) <= width {
+        return Cow::Borrowed(text);
+    }
+    let (mut out, style) = head(text, width);
+    if width > 0 {
+        out.push('…');
+        style.close(&mut out);
+    }
     Cow::Owned(out)
 }
 
@@ -589,7 +594,7 @@ pub(crate) fn shift(line: &str, fixed: usize, by: usize) -> Cow<'_, str> {
                 col += width;
                 if from >= fixed && !marked {
                     marked = true;
-                    out.push_str("\x1b[0m\x1b[7m‹\x1b[0m");
+                    push_mark(&mut out, '‹');
                     style.restore(&mut out);
                 }
                 // Tabs are spelled out, as their stops would not move with the text.
@@ -614,9 +619,8 @@ pub(crate) fn shift(line: &str, fixed: usize, by: usize) -> Cow<'_, str> {
 /// `line` with reverse video over the parts of its text in `ranges`, which are byte ranges of
 /// [`plain`]`(line)`, in order. A grapheme that is partly in one is marked whole.
 pub(crate) fn highlight(line: &str, ranges: &[Range<usize>]) -> String {
-    const ON: &str = "\x1b[7m";
     const OFF: &str = "\x1b[27m";
-    let mut out = String::with_capacity(line.len() + ranges.len() * (ON.len() + OFF.len()));
+    let mut out = String::with_capacity(line.len() + ranges.len() * (REVERSE.len() + OFF.len()));
     let mut ranges = ranges.iter().peekable();
     let mut at = 0;
     let mut on = false;
@@ -626,7 +630,7 @@ pub(crate) fn highlight(line: &str, ranges: &[Range<usize>]) -> String {
                 out.push_str(escape);
                 // It may have been a reset.
                 if on {
-                    out.push_str(ON);
+                    out.push_str(REVERSE);
                 }
             }
             Token::Space(s) | Token::Glyph(s, _) => {
@@ -634,7 +638,7 @@ pub(crate) fn highlight(line: &str, ranges: &[Range<usize>]) -> String {
                 at += s.len();
                 let marked = ranges.peek().is_some_and(|range| range.start < at);
                 if marked != on {
-                    out.push_str(if marked { ON } else { OFF });
+                    out.push_str(if marked { REVERSE } else { OFF });
                     on = marked;
                 }
                 out.push_str(s);
@@ -652,32 +656,22 @@ pub(crate) fn truncate(line: &str, width: usize) -> Cow<'_, str> {
     if visible_width(line) <= width {
         return Cow::Borrowed(line);
     }
-    let mut out = String::new();
-    let mut style = Style::default();
-    let mut col = 0;
-    for token in tokens(line) {
-        let token_width = columns(token, col);
-        // One column is kept for the marker.
-        if col + token_width >= width {
-            break;
-        }
-        col += token_width;
-        match token {
-            Token::Escape(escape) => {
-                out.push_str(escape);
-                style.apply(escape);
-            }
-            Token::Space(s) | Token::Glyph(s, _) => out.push_str(s),
-        }
-    }
-    // The reset below ends any style, but not a hyperlink.
+    let (mut out, style) = head(line, width);
+    // The mark resets any style, but that doesn't end a hyperlink.
     if style.link.is_some() {
         out.push_str(LINK_END);
     }
     if width > 0 {
-        out.push_str("\x1b[0m\x1b[7m›\x1b[0m");
+        push_mark(&mut out, '›');
     }
     Cow::Owned(out)
+}
+
+/// A reversed `mark`, in no other style, to say that there is more beyond it.
+fn push_mark(out: &mut String, mark: char) {
+    out.extend([RESET, REVERSE]);
+    out.push(mark);
+    out.push_str(RESET);
 }
 
 #[cfg(test)]

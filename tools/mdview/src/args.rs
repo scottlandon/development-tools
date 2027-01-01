@@ -42,7 +42,7 @@ Options:
 
 /// Whether to do something that depends on where the output is going.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum When {
+enum When {
     #[default]
     Auto,
     Always,
@@ -93,7 +93,6 @@ pub(crate) enum Command {
 }
 
 /// The parts of the surroundings that change what `auto` means.
-#[derive(Default)]
 pub(crate) struct Environment {
     stdout_is_terminal: bool,
     /// `NO_COLOR` is set to something.
@@ -142,8 +141,9 @@ impl Args {
         }
     }
 
-    /// How to render for `width` columns, or what is wrong with the environment.
-    pub(crate) fn options(&self, env: &Environment, width: usize) -> Result<render::Options, String> {
+    /// How to render, or what is wrong with the environment. The width is a stand-in until the
+    /// terminal's is asked for.
+    pub(crate) fn options(&self, env: &Environment) -> Result<render::Options, String> {
         if self.follow && !env.stdout_is_terminal {
             return Err("--follow needs a terminal on standard output".to_string());
         }
@@ -168,7 +168,7 @@ impl Args {
             color,
             links,
             theme,
-            width,
+            width: 80,
         })
     }
 
@@ -176,10 +176,7 @@ impl Args {
     fn theme_choice(&self, env: &Environment) -> Result<ThemeChoice, String> {
         match (self.theme, &env.theme) {
             (Some(choice), _) => Ok(choice),
-            (None, Some(name)) => name.to_str().and_then(ThemeChoice::from_name).ok_or_else(|| {
-                let name = name.display();
-                format!("MDVIEW_THEME takes {}, not `{name}`", theme::NAMES)
-            }),
+            (None, Some(name)) => theme_named("MDVIEW_THEME", &name.to_string_lossy()),
             (None, None) => Ok(ThemeChoice::Auto),
         }
     }
@@ -200,6 +197,11 @@ impl Args {
         }
         Ok(())
     }
+}
+
+/// The theme called `name`, which `source`, a flag or a variable, asked for.
+fn theme_named(source: &str, name: &str) -> Result<ThemeChoice, String> {
+    ThemeChoice::from_name(name).ok_or_else(|| format!("{source} takes {}, not `{name}`", theme::NAMES))
 }
 
 /// Reads the arguments that follow the program's name. A flag's value may follow `=` or come next.
@@ -229,20 +231,17 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
                 .or_else(|| args.next().and_then(|v| v.into_string().ok()))
                 .ok_or_else(|| format!("{flag} needs a value"))
         };
-        match flag {
-            "--pager" if inline.is_none() => parsed.paging = Paging::Always,
-            "-P" | "--no-pager" if inline.is_none() => parsed.paging = Paging::Never,
-            "--follow" if inline.is_none() => parsed.follow = true,
-            "--mouse" if inline.is_none() => parsed.mouse = true,
-            "-h" | "--help" if inline.is_none() => return Ok(Command::Help),
-            "-V" | "--version" if inline.is_none() => return Ok(Command::Version),
-            "--color" => parsed.color = When::parse(flag, &value()?)?,
-            "--links" => parsed.links = When::parse(flag, &value()?)?,
-            "--theme" => {
-                let name = value()?;
-                let choice = ThemeChoice::from_name(&name);
-                parsed.theme = Some(choice.ok_or_else(|| format!("{flag} takes {}, not `{name}`", theme::NAMES))?);
-            }
+        // A flag that takes no value must not be given one.
+        match (flag, inline) {
+            ("--pager", None) => parsed.paging = Paging::Always,
+            ("-P" | "--no-pager", None) => parsed.paging = Paging::Never,
+            ("--follow", None) => parsed.follow = true,
+            ("--mouse", None) => parsed.mouse = true,
+            ("-h" | "--help", None) => return Ok(Command::Help),
+            ("-V" | "--version", None) => return Ok(Command::Version),
+            ("--color", _) => parsed.color = When::parse(flag, &value()?)?,
+            ("--links", _) => parsed.links = When::parse(flag, &value()?)?,
+            ("--theme", _) => parsed.theme = Some(theme_named(flag, &value()?)?),
             _ => return Err(unexpected()),
         }
     }
@@ -283,7 +282,7 @@ mod tests {
     }
 
     fn options(args: &[&str], env: &Environment) -> render::Options {
-        view(args).options(env, 80).unwrap()
+        view(args).options(env).unwrap()
     }
 
     fn linked(args: &[&str], stdout_is_terminal: bool, vars: &[(&str, &str)]) -> bool {
@@ -305,7 +304,7 @@ mod tests {
         assert_eq!(theme(&["--theme=solarized-dark"], &[]), Theme::SolarizedDark);
 
         let env = environment(true, &[("MDVIEW_THEME", "solarized")]);
-        let error = view(&[]).options(&env, 80).err().unwrap();
+        let error = view(&[]).options(&env).err().unwrap();
         assert!(error.contains("MDVIEW_THEME") && error.contains("solarized"), "{error}");
     }
 
@@ -458,8 +457,8 @@ mod tests {
             assert!(error.contains(message), "{args:?}: {error}");
         }
         let follow = view(&["--follow", "a.md"]);
-        assert!(follow.options(&environment(true, &[]), 80).is_ok());
-        let error = follow.options(&environment(false, &[]), 80).err().unwrap();
+        assert!(follow.options(&environment(true, &[])).is_ok());
+        let error = follow.options(&environment(false, &[])).err().unwrap();
         assert!(error.contains("terminal"), "{error}");
     }
 

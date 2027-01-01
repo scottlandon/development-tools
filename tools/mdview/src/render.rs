@@ -92,7 +92,7 @@ pub(crate) fn render(markdown: &str, options: &Options, out: &mut impl Write) ->
     let markdown = markdown.replace("\r\n", "\n").replace('\r', "\n");
     let markdown = without_front_matter(&markdown);
     let mut renderer = Renderer::new(*options);
-    let quote_bar = format!("{}│{} ", renderer.sgr(renderer.palette.muted), renderer.sgr("0"));
+    let quote_bar = renderer.muted("│") + " ";
     let mut out = Wrapper::new(out, options.width, quote_bar);
     // Nothing from the document reaches the renderer without being sanitised.
     renderer.render(Parser::new_ext(markdown, syntax).map(sanitize::event), &mut out)?;
@@ -218,6 +218,11 @@ impl Renderer {
         } else {
             String::new()
         }
+    }
+
+    /// `text` in the muted colour and no other style: for the lines and bars mdview draws itself.
+    fn muted(&self, text: &str) -> String {
+        format!("{}{text}{}", self.sgr(self.palette.muted), self.sgr("0"))
     }
 
     /// Writes inline content, or holds on to it if its block isn't laid out yet.
@@ -408,23 +413,7 @@ impl Renderer {
                 });
             }
             Tag::Item => self.start_item(out)?,
-            Tag::FootnoteDefinition(label) => {
-                if self.after_footnote && self.gap {
-                    out.break_line()?;
-                    self.gap = false;
-                } else {
-                    self.start_block(out)?;
-                }
-                let marker = format!("[^{label}]:");
-                // A short label stays put while its text wraps beside it; a long one wraps too.
-                let hangs = marker.width() < out.available() / 2;
-                self.colored(out, self.palette.muted, &marker)?;
-                self.put(out, " ")?;
-                let column = if hangs { out.hang() } else { 4 };
-                out.push_indent(column);
-                self.blocks.push(Block::Footnote);
-                self.at_marker = true;
-            }
+            Tag::FootnoteDefinition(label) => self.start_footnote(&label, out)?,
             Tag::Link {
                 link_type, dest_url, ..
             } => self.start_link(out, link_type, &dest_url)?,
@@ -465,6 +454,25 @@ impl Renderer {
         let column = out.hang();
         out.push_indent(column);
         self.blocks.push(Block::Item);
+        self.at_marker = true;
+        Ok(())
+    }
+
+    fn start_footnote<W: Write>(&mut self, label: &str, out: &mut Wrapper<W>) -> io::Result<()> {
+        if self.after_footnote && self.gap {
+            out.break_line()?;
+            self.gap = false;
+        } else {
+            self.start_block(out)?;
+        }
+        let marker = format!("[^{label}]:");
+        // A short label stays put while its text wraps beside it; a long one wraps too.
+        let hangs = marker.width() < out.available() / 2;
+        self.colored(out, self.palette.muted, &marker)?;
+        self.put(out, " ")?;
+        let column = if hangs { out.hang() } else { 4 };
+        out.push_indent(column);
+        self.blocks.push(Block::Footnote);
         self.at_marker = true;
         Ok(())
     }
@@ -698,7 +706,7 @@ impl Renderer {
             }
             None => format!("┌{}", "─".repeat(border_len)),
         };
-        writeln!(out, "{}{top}{}", self.sgr(self.palette.muted), self.sgr("0"))?;
+        writeln!(out, "{}", self.muted(&top))?;
         self.code_block = Some(CodeBlock {
             lang,
             text: String::new(),
@@ -716,8 +724,8 @@ impl Renderer {
                 fixed: out.prefix_width() + 2,
             });
         }
-        let bottom = "─".repeat(border_len(out));
-        writeln!(out, "{}└{bottom}{}", self.sgr(self.palette.muted), self.sgr("0"))?;
+        let bottom = format!("└{}", "─".repeat(border_len(out)));
+        writeln!(out, "{}", self.muted(&bottom))?;
         out.set_preformatted(false);
         self.gap = true;
         Ok(())
@@ -761,7 +769,7 @@ impl Renderer {
     fn horizontal_rule<W: Write>(&mut self, out: &mut Wrapper<W>) -> io::Result<()> {
         self.start_block(out)?;
         let rule = "─".repeat(out.available().min(80));
-        writeln!(out, "{}{rule}{}", self.sgr(self.palette.muted), self.sgr("0"))?;
+        writeln!(out, "{}", self.muted(&rule))?;
         self.gap = true;
         Ok(())
     }

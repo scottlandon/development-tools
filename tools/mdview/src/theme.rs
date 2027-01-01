@@ -25,10 +25,9 @@ impl Theme {
 }
 
 /// The theme asked for, which may be left to the terminal's background to decide.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ThemeChoice {
     /// [`Theme::Dark`] or [`Theme::Light`], as [`crate::background`] finds.
-    #[default]
     Auto,
     Fixed(Theme),
 }

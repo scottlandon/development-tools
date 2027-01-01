@@ -255,12 +255,8 @@ impl Pager {
         documents: Vec<Document>,
         layout: impl Fn(&str, usize) -> io::Result<Rendered> + 'static,
     ) -> io::Result<Self> {
-        let view = match documents.first() {
-            Some(document) => layout(&document.text, usize::from(term_width))?,
-            None => Rendered::default(),
-        };
-        Ok(Pager {
-            view,
+        let mut pager = Pager {
+            view: Rendered::default(),
             layout: Box::new(layout),
             places: vec![Place::default(); documents.len()],
             documents,
@@ -277,7 +273,9 @@ impl Pager {
             mouse: false,
             follow: false,
             lost: None,
-        })
+        };
+        pager.relayout()?;
+        Ok(pager)
     }
 
     /// Scrolls with the mouse wheel. The terminal then passes the mouse on instead of selecting
@@ -354,7 +352,7 @@ impl Pager {
             }
 
             // A followed file is looked at every so often.
-            if self.follow && looked.is_none_or(|at| at.elapsed() >= FOLLOW_INTERVAL) {
+            if looked.is_none_or(|at| at.elapsed() >= FOLLOW_INTERVAL) {
                 stale |= self.check_file();
                 looked = Some(Instant::now());
             }
@@ -425,9 +423,7 @@ impl Pager {
             return;
         }
         // The line of the current match may now hold something else.
-        if let Some(search) = &mut self.search {
-            search.current = None;
-        }
+        self.forget_current_match();
         self.scroll = if at_end { usize::MAX } else { self.scroll }.min(self.max_scroll());
         if let Mode::Contents(chosen) = self.mode {
             self.mode = if self.view.headings.is_empty() {
@@ -536,6 +532,13 @@ impl Pager {
         }
     }
 
+    /// Has `n` and `N` go on from the screen, rather than from the match last jumped to.
+    fn forget_current_match(&mut self) {
+        if let Some(search) = &mut self.search {
+            search.current = None;
+        }
+    }
+
     fn find_matches(&mut self) {
         self.matches.clear();
         if let Some(search) = &self.search {
@@ -567,9 +570,7 @@ impl Pager {
             self.notify(format!("cannot show that file: {e}"));
             return;
         }
-        if let Some(search) = &mut self.search {
-            search.current = None;
-        }
+        self.forget_current_match();
         self.shift = 0;
         let place = self.places.get(index).copied().unwrap_or_default();
         self.scroll = place.scroll_in(self.view.lines.len()).min(self.max_scroll());

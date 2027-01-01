@@ -23,8 +23,8 @@ fn main() -> ExitCode {
     let result = match args::parse(std::env::args_os().skip(1)) {
         Ok(Command::View(args)) => {
             let env = Environment::new(io::stdout().is_terminal(), |name| std::env::var_os(name));
-            // The width isn't known yet; this is to complain before waiting on standard input.
-            return match args.options(&env, 80) {
+            // Before standard input is waited on, so that a mistake is complained of at once.
+            return match args.options(&env) {
                 Ok(options) => view(&args, &env, options),
                 Err(message) => usage_error(&message),
             };
@@ -89,8 +89,7 @@ fn view(args: &Args, env: &Environment, mut options: render::Options) -> ExitCod
     let notice = failures.into_iter().next();
     match show(args, documents, inputs.len() > 1, notice, options) {
         Ok(Some(signal)) => ExitCode::from(signals::exit_status(signal)),
-        Ok(None) => exit_code(Ok(()), all_read),
-        Err(e) => exit_code(Err(e), all_read),
+        shown => exit_code(shown.map(drop), all_read),
     }
 }
 
@@ -123,9 +122,9 @@ fn show(
         Ok(!several && pager::fits_screen(&lines, term_width, term_height))
     };
 
-    // When piped, stream directly without the pager
     // A file being followed may yet grow past the screen.
     let fits = paging == Paging::Auto && !args.follow && short()?;
+    // When piped, stream directly without the pager
     if !io::stdout().is_terminal() || paging == Paging::Never || fits {
         print(&documents, several, &options, &mut io::stdout().lock())?;
         return Ok(None);
