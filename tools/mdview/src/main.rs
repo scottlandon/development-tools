@@ -34,10 +34,8 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &Args) -> io::Result<()> {
-    let env = Environment {
-        stdout_is_terminal: io::stdout().is_terminal(),
-        no_color: std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()),
-    };
+    let stdout_is_terminal = io::stdout().is_terminal();
+    let env = Environment::new(stdout_is_terminal, |name| std::env::var_os(name));
 
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
@@ -50,7 +48,7 @@ fn run(args: &Args) -> io::Result<()> {
     let options = args.options(&env, usize::from(term_width));
 
     // When piped, stream directly without the pager
-    if !env.stdout_is_terminal {
+    if !stdout_is_terminal {
         let stdout = io::stdout();
         let mut out = stdout.lock();
         return render::render(&input, &options, &mut out);

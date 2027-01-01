@@ -88,16 +88,32 @@ fn word_end(tokens: &[Token], start: usize) -> usize {
     tokens.len()
 }
 
-/// The styling in force at some point in the output: the escape that set each attribute, in order.
+/// Ends a hyperlink (OSC 8).
+pub(crate) const LINK_END: &str = "\x1b]8;;\x1b\\";
+
+/// The styling in force at some point in the output.
 #[derive(Default)]
-struct Style(Vec<(u16, String)>);
+struct Style {
+    /// The escape that set each attribute, in order.
+    attributes: Vec<(u16, String)>,
+    /// The escape that opened the hyperlink we are inside.
+    link: Option<String>,
+}
 
 impl Style {
     const FOREGROUND: u16 = 38;
     const BACKGROUND: u16 = 48;
 
-    /// Follows an SGR sequence (`ESC [ … m`); anything else leaves the style alone.
+    /// Follows an SGR sequence (`ESC [ … m`) or a hyperlink (`ESC ] 8 ; … ; URI ST`); anything else
+    /// leaves the style alone.
     fn apply(&mut self, escape: &str) {
+        if let Some(link) = escape.strip_prefix("\x1b]8;") {
+            let link = link.trim_end_matches(['\x07', '\\', '\x1b']);
+            // With no address, it is the end of a link.
+            let opens = link.split_once(';').is_some_and(|(_, uri)| !uri.is_empty());
+            self.link = opens.then(|| escape.to_string());
+            return;
+        }
         let Some(params) = escape.strip_prefix("\x1b[").and_then(|e| e.strip_suffix('m')) else {
             return;
         };
@@ -107,10 +123,10 @@ impl Style {
                 continue;
             };
             match code {
-                0 => self.0.clear(),
+                0 => self.attributes.clear(),
                 1..=9 => self.set(code, param),
-                22 => self.0.retain(|(slot, _)| *slot != 1 && *slot != 2),
-                23..=29 => self.0.retain(|(slot, _)| *slot != code - 20),
+                22 => self.attributes.retain(|(slot, _)| *slot != 1 && *slot != 2),
+                23..=29 => self.attributes.retain(|(slot, _)| *slot != code - 20),
                 30..=37 | 90..=97 => self.set(Self::FOREGROUND, param),
                 40..=47 | 100..=107 => self.set(Self::BACKGROUND, param),
                 Self::FOREGROUND | Self::BACKGROUND => {
@@ -123,24 +139,28 @@ impl Style {
                     }
                     self.set(code, &value);
                 }
-                39 => self.0.retain(|(slot, _)| *slot != Self::FOREGROUND),
-                49 => self.0.retain(|(slot, _)| *slot != Self::BACKGROUND),
+                39 => self.attributes.retain(|(slot, _)| *slot != Self::FOREGROUND),
+                49 => self.attributes.retain(|(slot, _)| *slot != Self::BACKGROUND),
                 _ => {}
             }
         }
     }
 
     fn set(&mut self, slot: u16, params: &str) {
-        self.0.retain(|(s, _)| *s != slot);
-        self.0.push((slot, format!("\x1b[{params}m")));
+        self.attributes.retain(|(s, _)| *s != slot);
+        self.attributes.push((slot, format!("\x1b[{params}m")));
     }
 
     fn restore(&self, out: &mut String) {
-        out.extend(self.0.iter().map(|(_, escape)| escape.as_str()));
+        out.extend(self.link.as_deref());
+        out.extend(self.attributes.iter().map(|(_, escape)| escape.as_str()));
     }
 
     fn close(&self, out: &mut String) {
-        if !self.0.is_empty() {
+        if self.link.is_some() {
+            out.push_str(LINK_END);
+        }
+        if !self.attributes.is_empty() {
             out.push_str(RESET);
         }
     }
@@ -513,6 +533,7 @@ pub(crate) fn truncate(line: &str, width: usize) -> Cow<'_, str> {
         return Cow::Borrowed(line);
     }
     let mut out = String::new();
+    let mut style = Style::default();
     let mut col = 0;
     for token in tokens(line) {
         let token_width = columns(token, col);
@@ -522,8 +543,16 @@ pub(crate) fn truncate(line: &str, width: usize) -> Cow<'_, str> {
         }
         col += token_width;
         match token {
-            Token::Escape(s) | Token::Space(s) | Token::Glyph(s, _) => out.push_str(s),
+            Token::Escape(escape) => {
+                out.push_str(escape);
+                style.apply(escape);
+            }
+            Token::Space(s) | Token::Glyph(s, _) => out.push_str(s),
         }
+    }
+    // The reset below ends any style, but not a hyperlink.
+    if style.link.is_some() {
+        out.push_str(LINK_END);
     }
     if width > 0 {
         out.push_str("\x1b[0m\x1b[7m›\x1b[0m");
@@ -549,6 +578,21 @@ mod tests {
             layout(7, "\x1b[1m\x1b[38;2;1;2;3maaa bbb\x1b[22m ccc\x1b[39m ddd"),
             "\x1b[1m\x1b[38;2;1;2;3maaa bbb\x1b[22m\x1b[0m\n\x1b[38;2;1;2;3mccc\x1b[39m ddd"
         );
+    }
+
+    #[test]
+    fn a_hyperlink_is_closed_at_a_break_and_reopened_after_it() {
+        let open = "\x1b]8;id=1;http://x/;y\x1b\\";
+        let end = LINK_END;
+        assert_eq!(visible_width(&format!("{open}ab{end}")), 2);
+        assert_eq!(
+            layout(3, &format!("{open}aaa bbb{end} ccc")),
+            format!("{open}aaa{end}\n{open}bbb{end}\nccc")
+        );
+        // Cutting a line short ends the link too, so that it doesn't run on to what is drawn next.
+        let cut = truncate(&format!("{open}abcdef{end}"), 4).into_owned();
+        assert_eq!(cut, format!("{open}abc{end}\x1b[0m\x1b[7m›\x1b[0m"));
+        assert_eq!(clip(&format!("{open}abcdef{end}"), 4), format!("{open}abc…{end}"));
     }
 
     #[test]

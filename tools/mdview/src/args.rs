@@ -19,6 +19,9 @@ When standard output is not a terminal, the rendered text is printed instead.
 Options:
       --color=WHEN  auto (default), always or never. auto colours only a terminal,
                     and not at all if NO_COLOR is set
+      --links=WHEN  auto (default), always or never: clickable links (OSC 8), which
+                    hide the address. Needs colour. auto turns them off in terminals
+                    known not to support them
   -h, --help        Print this help
   -V, --version     Print the version
 ";
@@ -47,6 +50,7 @@ impl When {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Args {
     color: When,
+    links: When,
 }
 
 /// What the command line asks for.
@@ -60,9 +64,32 @@ pub(crate) enum Command {
 /// The parts of the surroundings that change what `auto` means.
 #[derive(Default)]
 pub(crate) struct Environment {
-    pub(crate) stdout_is_terminal: bool,
+    stdout_is_terminal: bool,
     /// `NO_COLOR` is set to something.
-    pub(crate) no_color: bool,
+    no_color: bool,
+    /// The terminal is one that would drop a hyperlink, and its address with it.
+    no_hyperlinks: bool,
+}
+
+impl Environment {
+    /// Reads what matters through `var`, which looks an environment variable up.
+    pub(crate) fn new(stdout_is_terminal: bool, var: impl Fn(&str) -> Option<OsString>) -> Self {
+        let is_set = |name| var(name).is_some_and(|v| !v.is_empty());
+        let term = var("TERM").unwrap_or_default();
+        let term = term.to_string_lossy();
+        // Multiplexers only pass links on if configured to.
+        let no_hyperlinks = is_set("TMUX")
+            || is_set("STY")
+            || var("TERM_PROGRAM").is_some_and(|p| p == "Apple_Terminal")
+            || matches!(&*term, "dumb" | "linux")
+            || term.starts_with("screen")
+            || term.starts_with("tmux");
+        Environment {
+            stdout_is_terminal,
+            no_color: is_set("NO_COLOR"),
+            no_hyperlinks,
+        }
+    }
 }
 
 impl Args {
@@ -73,7 +100,14 @@ impl Args {
             When::Never => false,
             When::Auto => env.stdout_is_terminal && !env.no_color,
         };
-        render::Options { color, width }
+        // Hyperlinks are escape sequences too, so plain output has none.
+        let links = color
+            && match self.links {
+                When::Always => true,
+                When::Never => false,
+                When::Auto => env.stdout_is_terminal && !env.no_hyperlinks,
+            };
+        render::Options { color, links, width }
     }
 }
 
@@ -98,6 +132,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
             "-h" | "--help" if inline.is_none() => return Ok(Command::Help),
             "-V" | "--version" if inline.is_none() => return Ok(Command::Version),
             "--color" => parsed.color = When::parse(flag, &value()?)?,
+            "--links" => parsed.links = When::parse(flag, &value()?)?,
             _ => return Err(unexpected()),
         }
     }
@@ -119,12 +154,51 @@ mod tests {
         }
     }
 
+    fn environment(stdout_is_terminal: bool, vars: &[(&str, &str)]) -> Environment {
+        Environment::new(stdout_is_terminal, |name| {
+            vars.iter().find(|(n, _)| *n == name).map(|(_, v)| OsString::from(v))
+        })
+    }
+
     fn colored(args: &[&str], stdout_is_terminal: bool, no_color: bool) -> bool {
-        let env = Environment {
-            stdout_is_terminal,
-            no_color,
-        };
-        view(args).options(&env, 80).color
+        let vars: &[_] = if no_color { &[("NO_COLOR", "1")] } else { &[] };
+        view(args).options(&environment(stdout_is_terminal, vars), 80).color
+    }
+
+    fn linked(args: &[&str], stdout_is_terminal: bool, vars: &[(&str, &str)]) -> bool {
+        view(args).options(&environment(stdout_is_terminal, vars), 80).links
+    }
+
+    #[test]
+    fn an_empty_no_color_does_not_count() {
+        assert!(view(&[]).options(&environment(true, &[("NO_COLOR", "")]), 80).color);
+    }
+
+    #[test]
+    fn auto_links_need_colour_and_a_terminal_that_can_show_them() {
+        assert!(linked(&[], true, &[("TERM", "xterm-256color")]));
+        assert!(!linked(&[], false, &[]));
+        assert!(!linked(&[], true, &[("NO_COLOR", "1")]));
+        for var in [
+            ("TERM", "dumb"),
+            ("TERM", "linux"),
+            ("TERM", "screen-256color"),
+            ("TERM", "tmux-256color"),
+            ("TMUX", "/tmp/x"),
+            ("STY", "1.x"),
+            ("TERM_PROGRAM", "Apple_Terminal"),
+        ] {
+            assert!(!linked(&[], true, &[var]), "{var:?}");
+            assert!(linked(&["--links=always"], true, &[var]), "{var:?}");
+        }
+    }
+
+    #[test]
+    fn links_can_be_forced_either_way_but_not_into_plain_output() {
+        assert!(linked(&["--color=always", "--links", "always"], false, &[]));
+        assert!(!linked(&["--links=never"], true, &[]));
+        assert!(!linked(&["--links=always"], false, &[]));
+        assert!(!linked(&["--links=always", "--color=never"], true, &[]));
     }
 
     #[test]

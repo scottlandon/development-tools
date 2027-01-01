@@ -63,8 +63,23 @@ fn colour_follows_the_flag_then_no_color_then_the_terminal() {
 }
 
 #[test]
+fn links_are_clickable_only_when_asked_for_or_on_a_terminal() {
+    let piped = printed(&["--color=always"], &[]);
+    assert!(!piped.contains("\x1b]8;"), "{piped:?}");
+    let forced = printed(&["--color=always", "--links=always"], &[]);
+    assert!(forced.contains(";https://example.com\x1b\\"), "{forced:?}");
+    // Plain output has no escape sequences, whatever else is asked.
+    assert!(!printed(&["--links=always"], &[]).contains('\x1b'));
+}
+
+#[test]
 fn a_bad_flag_value_is_a_usage_error() {
-    for args in [&["--color=sometimes"][..], &["--color"], &["--colour=never"]] {
+    for args in [
+        &["--color=sometimes"][..],
+        &["--color"],
+        &["--colour=never"],
+        &["--links=maybe"],
+    ] {
         let out = run(args, SAMPLE);
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout), "");

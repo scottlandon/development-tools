@@ -3,9 +3,10 @@
 use crate::sanitize;
 use crate::table::Table;
 use crate::theme::{self, Palette};
-use crate::wrap::Wrapper;
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Parser, Tag, TagEnd};
+use crate::wrap::{LINK_END, Wrapper};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, LinkType, Parser, Tag, TagEnd};
 use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::sync::LazyLock;
 use syntect::easy::HighlightLines;
@@ -24,6 +25,8 @@ static HIGHLIGHT: LazyLock<(SyntaxSet, ThemeSet)> =
 pub(crate) struct Options {
     /// Style the output. Without it there are no escape sequences at all; the layout is the same.
     pub(crate) color: bool,
+    /// Make links clickable (OSC 8) and leave their addresses out. Only used with `color`.
+    pub(crate) links: bool,
     /// The columns to lay out for.
     pub(crate) width: usize,
 }
@@ -65,6 +68,16 @@ struct CodeBlock {
     text: String,
 }
 
+struct Link {
+    url: String,
+    /// What the terminal is told to open, if the link is clickable.
+    target: Option<String>,
+    /// The words of the link, to tell whether they already say where it goes.
+    text: String,
+    /// An image stands in for the words.
+    has_image: bool,
+}
+
 struct Image {
     url: String,
     title: String,
@@ -90,7 +103,9 @@ struct Renderer {
     held: Option<String>,
     table: Option<Table>,
     image: Option<Image>,
-    link_url: Option<String>,
+    link: Option<Link>,
+    /// Numbers the hyperlinks, so that a terminal knows the parts of a wrapped one belong together.
+    links_opened: usize,
     // How deeply each inline style is nested.
     bold: u32,
     italic: u32,
@@ -112,7 +127,8 @@ impl Renderer {
             held: None,
             table: None,
             image: None,
-            link_url: None,
+            link: None,
+            links_opened: 0,
             bold: 0,
             italic: 0,
             strike: 0,
@@ -292,8 +308,19 @@ impl Renderer {
                 self.blocks.push(Block::Footnote);
                 self.at_marker = true;
             }
-            Tag::Link { dest_url, .. } => {
-                self.link_url = Some(dest_url.to_string());
+            Tag::Link {
+                link_type, dest_url, ..
+            } => {
+                let target = self.target(link_type, &dest_url);
+                if let Some(target) = &target {
+                    self.open_link(out, target)?;
+                }
+                self.link = Some(Link {
+                    url: dest_url.to_string(),
+                    target,
+                    text: String::new(),
+                    has_image: false,
+                });
             }
             Tag::Image { dest_url, title, .. } => {
                 self.image = Some(Image {
@@ -396,11 +423,7 @@ impl Renderer {
                 self.lists.pop();
                 self.end_block(out)?;
             }
-            TagEnd::Link => {
-                if let Some(url) = self.link_url.take() {
-                    self.address(out, &url)?;
-                }
-            }
+            TagEnd::Link => self.end_link(out)?,
             _ => {}
         }
         Ok(())
@@ -419,6 +442,51 @@ impl Renderer {
             out.set_preformatted(false);
         }
         self.gap = true;
+        Ok(())
+    }
+
+    /// Where a clickable link would go, if it is to be one: only with the option on, and only to
+    /// the web or a mail address. Relative paths and other schemes stay as text.
+    fn target(&self, link_type: LinkType, url: &str) -> Option<String> {
+        if !(self.options.links && self.options.color) {
+            return None;
+        }
+        let url = match link_type {
+            LinkType::Email => Cow::Owned(format!("mailto:{url}")),
+            _ => Cow::Borrowed(url),
+        };
+        hyperlink_target(&url)
+    }
+
+    fn open_link<W: Write>(&mut self, out: &mut Wrapper<W>, target: &str) -> io::Result<()> {
+        self.links_opened += 1;
+        let escape = format!("\x1b]8;id=md{};{target}\x1b\\", self.links_opened);
+        self.put(out, &escape)?;
+        self.style(out, "4")
+    }
+
+    fn close_link<W: Write>(&mut self, out: &mut Wrapper<W>) -> io::Result<()> {
+        self.style(out, "24")?;
+        self.put(out, LINK_END)
+    }
+
+    fn end_link<W: Write>(&mut self, out: &mut Wrapper<W>) -> io::Result<()> {
+        let Some(link) = self.link.take() else { return Ok(()) };
+        let says_where = link.text == link.url;
+        let show_address = if link.target.is_some() {
+            // Nothing to click on otherwise.
+            if link.text.is_empty() && !link.has_image {
+                self.put(out, &link.url)?;
+            }
+            self.close_link(out)?;
+            // Words that look like an address, but not this one, would mislead.
+            !says_where && (link.text.contains("://") || link.text.starts_with("www."))
+        } else {
+            !says_where
+        };
+        if show_address {
+            self.address(out, &link.url)?;
+        }
         Ok(())
     }
 
@@ -456,15 +524,28 @@ impl Renderer {
             .into_iter()
             .find(|s| !s.is_empty())
             .map_or("", String::as_str);
-        self.colored(out, self.palette.muted, &format!("[image: {label}]"))?;
+        let label_text = format!("[image: {label}]");
         // Inside a link, it is the link's address that matters.
-        if self.link_url.is_none() && label != image.url {
+        if let Some(link) = &mut self.link {
+            link.has_image = true;
+            return self.colored(out, self.palette.muted, &label_text);
+        }
+        if let Some(target) = self.target(LinkType::Inline, &image.url) {
+            self.open_link(out, &target)?;
+            self.colored(out, self.palette.muted, &label_text)?;
+            return self.close_link(out);
+        }
+        self.colored(out, self.palette.muted, &label_text)?;
+        if label != image.url {
             self.address(out, &image.url)?;
         }
         Ok(())
     }
 
     fn text<W: Write>(&mut self, text: &str, out: &mut Wrapper<W>) -> io::Result<()> {
+        if let Some(link) = &mut self.link {
+            link.text.push_str(text);
+        }
         if let Some(code) = &mut self.code_block {
             code.text.push_str(text);
             Ok(())
@@ -536,6 +617,9 @@ impl Renderer {
     }
 
     fn inline_code<W: Write>(&mut self, code: &str, out: &mut Wrapper<W>) -> io::Result<()> {
+        if let Some(link) = &mut self.link {
+            link.text.push_str(code);
+        }
         let text = format!("`{code}`");
         if self.heading.is_some() {
             self.put(out, &text)
@@ -577,6 +661,31 @@ impl Renderer {
     }
 }
 
+/// `url` as it goes in a hyperlink, or nothing if it shouldn't be clickable.
+fn hyperlink_target(url: &str) -> Option<String> {
+    /// Terminals give up on longer ones, which would lose the address.
+    const LONGEST: usize = 2000;
+
+    let (scheme, _) = url.split_once(':')?;
+    if !["http", "https", "mailto"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+    {
+        return None;
+    }
+    // Only printable ASCII may appear, so that nothing can end the sequence early.
+    let mut target = String::with_capacity(url.len());
+    for byte in url.bytes() {
+        if byte.is_ascii_graphic() {
+            target.push(char::from(byte));
+        } else {
+            // Writing to a string cannot fail.
+            _ = write!(target, "%{byte:02X}");
+        }
+    }
+    (target.len() <= LONGEST).then_some(target)
+}
+
 /// The length of a code block's border after its corner: 60 columns, or what fits.
 fn border_len<W: Write>(out: &Wrapper<W>) -> usize {
     out.available().saturating_sub(1).min(60)
@@ -592,7 +701,21 @@ mod tests {
     const NARROW: usize = 20;
 
     fn options(width: usize) -> Options {
-        Options { color: true, width }
+        Options {
+            color: true,
+            links: false,
+            width,
+        }
+    }
+
+    fn linked(markdown: &str, width: usize) -> String {
+        rendered(
+            markdown,
+            &Options {
+                links: true,
+                ..options(width)
+            },
+        )
     }
 
     fn rendered(markdown: &str, options: &Options) -> String {
@@ -610,9 +733,17 @@ mod tests {
         ansi_at(markdown, WIDTH)
     }
 
-    /// `styled` with every `ESC [ … m` removed.
+    /// `styled` with every `ESC [ … m` and hyperlink removed.
     fn strip(styled: &str) -> String {
-        let mut parts = styled.split("\x1b[");
+        let mut unlinked = String::new();
+        let mut rest = styled;
+        while let Some((before, link)) = rest.split_once("\x1b]8;") {
+            unlinked.push_str(before);
+            rest = link.split_once("\x1b\\").map_or("", |(_, after)| after);
+        }
+        unlinked.push_str(rest);
+
+        let mut parts = unlinked.split("\x1b[");
         let mut text = parts.next().unwrap_or_default().to_string();
         for part in parts {
             text.push_str(part.split_once('m').map_or(part, |(_, rest)| rest));
@@ -861,6 +992,78 @@ mod tests {
         assert_eq!(plain("> a\n>\n> b\n> > c\n\nd"), "│ a\n│\n│ b\n│\n│ │ c\n\nd\n");
     }
 
+    const END: &str = "\x1b[24m\x1b]8;;\x1b\\";
+
+    #[test]
+    fn a_clickable_link_hides_its_address() {
+        let out = linked("see [the site](https://example.com/a) now", WIDTH);
+        assert_eq!(
+            out,
+            format!("see \x1b]8;id=md1;https://example.com/a\x1b\\\x1b[4mthe site{END} now\n")
+        );
+        assert_eq!(
+            strip(&linked("<https://x.org> <me@x.org> [](http://e.org)", 60)),
+            "https://x.org me@x.org http://e.org\n"
+        );
+        assert!(linked("<me@x.org>", WIDTH).contains(";mailto:me@x.org\x1b"));
+        assert!(linked("![pic](https://x.org/p.png)", WIDTH).contains(";https://x.org/p.png\x1b"));
+    }
+
+    #[test]
+    fn an_address_is_kept_where_hiding_it_would_lose_or_mislead() {
+        // Not something to click on, so it stays as text.
+        for url in ["docs/a.md", "#part", "file:///etc/passwd", "javascript:x"] {
+            let out = linked(&format!("[here]({url})"), 60);
+            assert!(!out.contains("\x1b]8"), "{out:?}");
+            assert_eq!(strip(&out), format!("here ({url})\n"));
+        }
+        let out = strip(&linked("[https://good.example](https://evil.example)", 80));
+        assert_eq!(out, "https://good.example (https://evil.example)\n");
+    }
+
+    #[test]
+    fn nothing_in_an_address_can_break_out_of_a_hyperlink() {
+        assert_eq!(
+            hyperlink_target("http://x/a b&é^[").as_deref(),
+            Some("http://x/a%20b&%C3%A9^[")
+        );
+        assert_eq!(hyperlink_target(&format!("http://{}", "a".repeat(3000))), None);
+        // The two bytes that would end the sequence, ESC and a backslash, as entities.
+        let out = linked("[x](http://e/&#27;&#92;end)", WIDTH);
+        assert!(out.contains(";http://e/^[\\end\x1b\\"), "{out:?}");
+    }
+
+    #[test]
+    fn a_wrapped_link_is_clickable_on_every_line_and_ends_on_each() {
+        let out = linked("go to [the very long manual of everything](http://x.org) today", NARROW);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        for line in &lines[..2] {
+            assert_eq!(line.matches("\x1b]8;id=md1;http://x.org\x1b\\").count(), 1, "{line:?}");
+            assert_eq!(line.matches("\x1b]8;;\x1b\\").count(), 1, "{line:?}");
+        }
+        assert!(!lines[2].contains('\x1b'), "{lines:?}");
+        for width in [12, NARROW] {
+            for line in linked(EVERYTHING, width).lines() {
+                assert!(visible_width(line) <= width, "{line:?}");
+                let opened = line.matches("\x1b]8;id=").count();
+                assert_eq!(opened, line.matches("\x1b]8;;\x1b\\").count(), "{line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn links_work_in_headings_and_table_cells() {
+        let out = linked(
+            "## [Head](http://h.org)\n\n| a |\n|---|\n| [cell text that is long](http://c.org) |\n",
+            NARROW,
+        );
+        assert!(out.contains(";http://h.org\x1b"), "{out:?}");
+        let row = out.lines().find(|l| l.contains("http://c.org")).unwrap();
+        assert!(row.contains("…\x1b]8;;\x1b\\"), "{row:?}");
+        assert_eq!(visible_width(row), NARROW);
+    }
+
     #[test]
     fn a_rule_spans_the_width() {
         assert_eq!(lines("---"), ["─".repeat(WIDTH)]);
@@ -1094,6 +1297,23 @@ ls
     }
 
     #[test]
+    fn the_document_cannot_escape_through_a_hyperlink() {
+        for width in [NARROW, 200] {
+            let out = linked(&hostile(), width);
+            assert_eq!(stray_controls(&out), Vec::<char>::new(), "{out:?}");
+            let payloads: Vec<&str> = out
+                .split("\x1b]8;")
+                .skip(1)
+                .map(|link| link.split_once("\x1b\\").expect("an unterminated hyperlink").0)
+                .collect();
+            assert_ne!(payloads, [] as [&str; 0]);
+            for payload in payloads {
+                assert!(payload.bytes().all(|b| b.is_ascii_graphic()), "{payload:?}");
+            }
+        }
+    }
+
+    #[test]
     fn carriage_returns_end_lines_instead_of_being_shown() {
         assert_eq!(lines("```\r\na\r\nb\rc\r\n```\r\n")[1..4], ["  a", "  b", "  c"]);
     }
@@ -1102,7 +1322,15 @@ ls
     fn without_colour_there_are_no_escapes_and_the_layout_is_the_same() {
         for width in [12, NARROW, 80] {
             for markdown in [EVERYTHING.to_string(), hostile()] {
-                let bare = rendered(&markdown, &Options { color: false, width });
+                // Even if links are asked for.
+                let bare = rendered(
+                    &markdown,
+                    &Options {
+                        color: false,
+                        links: true,
+                        width,
+                    },
+                );
                 assert!(!bare.contains('\x1b'), "{bare:?}");
                 assert_eq!(bare, strip(&ansi_at(&markdown, width)), "{width}");
             }
