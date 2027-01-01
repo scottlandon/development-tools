@@ -2,6 +2,7 @@
 
 use crate::render::{CodeRegion, Rendered};
 use crate::search::Pattern;
+use crate::signals::{self, Received};
 use crate::source::Document;
 use crate::wrap::{self, truncate, visible_width};
 use crossterm::cursor::{Hide, MoveTo, Show};
@@ -18,7 +19,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::ops::{ControlFlow, Range};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The keys, for the help screen and `--help`.
 pub(crate) const KEYS: &str = "\x20 j k, Down Up          one line down, up
@@ -32,6 +33,7 @@ pub(crate) const KEYS: &str = "\x20 j k, Down Up          one line down, up
   t, :toc               contents: j k to choose, Enter to jump
   :n :p                 the next, previous file (; works as :)
   h, F1                 this help
+  Ctrl-Z                suspend (fg to come back)
   q, :q, Ctrl-C         quit
 ";
 
@@ -41,35 +43,74 @@ const CONTEXT: usize = 3;
 /// How often a followed file is looked at.
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(500);
 
+/// The longest wait for an event before looking for signals again.
+const TICK: Duration = Duration::from_millis(100);
+
 /// How far one key press moves code sideways.
 const SIDE_STEP: usize = 8;
 
 /// How far one notch of the mouse wheel scrolls.
 const WHEEL_LINES: isize = 3;
 
-/// Raw mode for as long as this lives. Dropping it puts the terminal back, whether the pager
-/// returned normally, failed or panicked.
+/// The terminal while the pager has it: raw mode and the alternate screen. Dropping this puts the
+/// terminal back, whether the pager returned normally, failed or panicked.
 struct TerminalGuard {
-    /// Whether the mouse may have been captured.
+    /// Whether to capture the mouse.
     mouse: bool,
+    /// Whether there is anything to put back.
+    held: bool,
 }
 
 impl TerminalGuard {
-    fn enable(mouse: bool) -> io::Result<Self> {
-        enable_raw_mode()?;
-        Ok(TerminalGuard { mouse })
+    fn new(mouse: bool) -> Self {
+        TerminalGuard { mouse, held: false }
     }
-}
 
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
-        // Nothing useful to do if restoring fails: we are already on the way out.
+    fn take(&mut self) -> io::Result<()> {
+        // Raw mode and key events go through /dev/tty when stdin is a pipe; crossterm handles that.
+        enable_raw_mode()?;
+        self.held = true;
+        execute!(io::stdout(), EnterAlternateScreen, Hide)?;
+        if self.mouse {
+            execute!(io::stdout(), EnableMouseCapture)?;
+        }
+        Ok(())
+    }
+
+    fn give_back(&mut self) {
+        if !std::mem::take(&mut self.held) {
+            return;
+        }
+        // Nothing useful to do if restoring fails: the terminal may well be gone.
         if self.mouse {
             let _ = execute!(io::stdout(), DisableMouseCapture);
         }
         let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
         let _ = disable_raw_mode();
     }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        self.give_back();
+    }
+}
+
+/// Why the event loop stopped.
+#[derive(Debug, PartialEq)]
+enum Pause {
+    /// A key or a signal said to.
+    Quit,
+    /// Ctrl-Z.
+    Suspend,
+    /// The process was stopped by other means and then continued, so the terminal may not be as it
+    /// was left.
+    Continued,
+}
+
+/// The next thing to happen at the terminal, if it does within `wait`.
+fn next_event(wait: Duration) -> io::Result<Option<TermEvent>> {
+    Ok(if event::poll(wait)? { Some(event::read()?) } else { None })
 }
 
 /// What the line being typed in the status bar is for.
@@ -257,43 +298,88 @@ impl Pager {
         self.message = Some(message);
     }
 
-    pub(crate) fn run(mut self) -> io::Result<()> {
-        // Raw mode and key events go through /dev/tty when stdin is a pipe; crossterm handles that.
-        let _restore = TerminalGuard::enable(self.mouse)?;
-        let mut out = io::stdout();
-        execute!(out, EnterAlternateScreen, Hide)?;
-        if self.mouse {
-            execute!(out, EnableMouseCapture)?;
+    /// Pages until told to quit. Returns the signal, if it was one that told.
+    pub(crate) fn run(mut self) -> io::Result<Option<i32>> {
+        // Before the terminal is touched, so that no signal can end the process with it changed.
+        let received = Received::listen()?;
+        let paged = self.page(&received);
+        // A terminal that has gone away fails every write; the signal saying so is the news.
+        match received.ending() {
+            Some(signal) => Ok(Some(signal)),
+            None => paged.map(|()| None),
         }
-        self.event_loop(&mut out)
     }
 
-    fn event_loop(&mut self, out: &mut impl Write) -> io::Result<()> {
+    fn page(&mut self, received: &Received) -> io::Result<()> {
+        let mut terminal = TerminalGuard::new(self.mouse);
+        let mut out = io::stdout();
+        loop {
+            terminal.take()?;
+            let pause = self.event_loop(&mut out, received, next_event)?;
+            terminal.give_back();
+            match pause {
+                Pause::Quit => return Ok(()),
+                Pause::Continued => {}
+                Pause::Suspend => {
+                    signals::suspend()?;
+                    // `kill` continues a stopped job so that it can die; the terminal is the
+                    // shell's then.
+                    if received.ending().is_some() {
+                        return Ok(());
+                    }
+                    // Continuing is expected here.
+                    received.take_continued();
+                }
+            }
+        }
+    }
+
+    fn event_loop(
+        &mut self,
+        out: &mut impl Write,
+        received: &Received,
+        mut next_event: impl FnMut(Duration) -> io::Result<Option<TermEvent>>,
+    ) -> io::Result<Pause> {
         // Whether the screen needs drawing again.
         let mut stale = true;
+        // When the followed file was last looked at.
+        let mut looked: Option<Instant> = None;
         loop {
-            // Refresh size each iteration to handle terminal resizes
-            if let Ok((width, height)) = terminal::size() {
-                self.resize(width, height)?;
+            // First, as there may be no terminal left to ask about or draw on.
+            if received.ending().is_some() {
+                return Ok(Pause::Quit);
             }
-            stale |= self.check_file();
+            if received.take_continued() {
+                return Ok(Pause::Continued);
+            }
+
+            // A followed file is looked at every so often.
+            if self.follow && looked.is_none_or(|at| at.elapsed() >= FOLLOW_INTERVAL) {
+                stale |= self.check_file();
+                looked = Some(Instant::now());
+            }
 
             if stale {
+                // Refresh size before drawing to handle terminal resizes
+                if let Ok((width, height)) = terminal::size() {
+                    self.resize(width, height)?;
+                }
                 self.draw(out)?;
-            }
-
-            // Between events, a followed file is looked at every so often.
-            if self.follow && !event::poll(FOLLOW_INTERVAL)? {
                 stale = false;
-                continue;
             }
 
+            let Some(event) = next_event(TICK)? else {
+                continue;
+            };
             // Anything else (a resize, say) just redraws.
             stale = true;
-            match event::read()? {
+            match event {
                 TermEvent::Key(key) if key.kind != KeyEventKind::Release => {
+                    if key.code == KeyCode::Char('z') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                        return Ok(Pause::Suspend);
+                    }
                     if self.handle_key(key).is_break() {
-                        return Ok(());
+                        return Ok(Pause::Quit);
                     }
                 }
                 // A captured mouse reports every movement, most of which change nothing.
@@ -1632,5 +1718,52 @@ mod tests {
         type_in(&mut p, ":wq");
         assert!(press(&mut p, KeyCode::Enter).is_continue());
         assert!(screen(&p).contains("unknown command: wq"));
+    }
+
+    /// Runs the event loop on the given events, and after them on none until it stops.
+    fn run_on(pager: &mut Pager, received: &Received, events: Vec<TermEvent>, then: impl Fn(&Received)) -> Pause {
+        let mut events = events.into_iter();
+        let mut waits = 0;
+        let next = |_| {
+            let event = events.next();
+            if event.is_none() {
+                waits += 1;
+                assert!(waits < 10, "the loop did not stop");
+                then(received);
+            }
+            Ok(event)
+        };
+        pager.event_loop(&mut Vec::new(), received, next).unwrap()
+    }
+
+    #[test]
+    fn a_signal_noted_while_waiting_ends_the_event_loop() {
+        let received = Received::default();
+        assert_eq!(run_on(&mut pager(), &received, Vec::new(), |r| r.note(15)), Pause::Quit);
+        assert_eq!(received.ending(), Some(15));
+    }
+
+    #[test]
+    fn a_signal_comes_before_keys_still_waiting() {
+        let received = Received::default();
+        received.note(1);
+        let mut p = pager();
+        let down = TermEvent::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(run_on(&mut p, &received, vec![down], |_| {}), Pause::Quit);
+        assert_eq!(p.scroll, 0);
+    }
+
+    #[test]
+    fn ctrl_z_suspends_in_any_mode_and_continuing_is_noticed() {
+        let mut p = pager();
+        let slash = TermEvent::Key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        let ctrl_z = TermEvent::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        let received = Received::default();
+        assert_eq!(run_on(&mut p, &received, vec![slash, ctrl_z], |_| {}), Pause::Suspend);
+        assert!(matches!(p.mode, Mode::Typing(_)), "what was being typed is kept");
+        assert_eq!(
+            run_on(&mut p, &received, Vec::new(), |r| r.note(signal_hook::consts::SIGCONT)),
+            Pause::Continued
+        );
     }
 }

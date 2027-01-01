@@ -798,6 +798,8 @@ version = "0.1.0"
 dependencies = [
  "crossterm",
  "pulldown-cmark",
+ "rustix",
+ "signal-hook",
  "syntect",
  "unicode-segmentation",
  "unicode-width",

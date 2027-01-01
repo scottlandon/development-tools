@@ -54,6 +54,10 @@ mdview --color=always README.md | less -R       # keep the colours through a pip
 In a terminal, mdview opens a full-screen pager, unless there is a single input that fits on the screen, which it
 prints and leaves (like `less -F`). `--pager` opens the pager anyway, and `--no-pager` (`-P`) never does.
 
+`Ctrl-Z` suspends the pager, and `fg` brings it back. The pager also puts the terminal back before it exits on
+`SIGHUP`, `SIGINT`, `SIGQUIT` or `SIGTERM` (from `kill`, or closing the window), with the usual status of 128 plus the
+signal's number. One that can't manage it within two seconds is killed regardless.
+
 ### Following a file
 
 `mdview --follow notes.md` opens the pager and shows the file again whenever it is written to, checking its size and
@@ -124,6 +128,7 @@ An unrecognised terminal without OSC 8 support would show only the words; `--lin
 | `t` or `:toc` | Table of contents: `j` / `k` or arrows choose, `Enter` jumps, `Esc` or `q` closes |
 | `:n` / `:p` | Next / previous file |
 | `h`, `F1` | Help (`q` or `Esc` closes it) |
+| `Ctrl-Z` | Suspend; `fg` comes back |
 | `q`, `Ctrl-C` | Quit |
 | `:` or `;` | Open the command line: `n`, `p`, `toc`, `q` (or `quit`), then `Enter`; `Esc` cancels |
 

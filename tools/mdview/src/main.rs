@@ -5,6 +5,7 @@ mod pager;
 mod render;
 mod sanitize;
 mod search;
+mod signals;
 mod source;
 mod table;
 mod theme;
@@ -38,7 +39,8 @@ fn main() -> ExitCode {
 fn exit_code(result: io::Result<()>, all_read: bool) -> ExitCode {
     match result {
         Err(e) if e.kind() != io::ErrorKind::BrokenPipe => {
-            eprintln!("Error: {e}");
+            // Not `eprintln!`, which panics if standard error is a terminal that has gone.
+            let _ = writeln!(io::stderr(), "Error: {e}");
             ExitCode::FAILURE
         }
         _ if all_read => ExitCode::SUCCESS,
@@ -79,17 +81,22 @@ fn view(args: &Args, options: render::Options) -> ExitCode {
     }
     // The pager hides what was just printed, so it repeats the first complaint.
     let notice = failures.into_iter().next();
-    exit_code(show(args, documents, inputs.len() > 1, notice, options), all_read)
+    match show(args, documents, inputs.len() > 1, notice, options) {
+        Ok(Some(signal)) => ExitCode::from(signals::exit_status(signal)),
+        Ok(None) => exit_code(Ok(()), all_read),
+        Err(e) => exit_code(Err(e), all_read),
+    }
 }
 
 /// Shows the documents, laid out for the terminal's width rather than the one in `options`.
+/// Returns the signal, if one ended the pager.
 fn show(
     args: &Args,
     documents: Vec<Document>,
     several: bool,
     notice: Option<String>,
     options: render::Options,
-) -> io::Result<()> {
+) -> io::Result<Option<i32>> {
     // Some pseudo-terminals report a size of zero, which is as good as not knowing it.
     let (term_width, term_height) = terminal::size()
         .ok()
@@ -114,7 +121,8 @@ fn show(
     // A file being followed may yet grow past the screen.
     let fits = paging == Paging::Auto && !args.follow && short()?;
     if !io::stdout().is_terminal() || paging == Paging::Never || fits {
-        return print(&documents, several, &options, &mut io::stdout().lock());
+        print(&documents, several, &options, &mut io::stdout().lock())?;
+        return Ok(None);
     }
 
     let layout = move |markdown: &str, width| render::render_lines(markdown, &render::Options { width, ..options });

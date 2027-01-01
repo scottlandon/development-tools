@@ -335,3 +335,66 @@ fn a_followed_file_is_shown_again_without_a_key_being_pressed() {
     });
     std::fs::remove_file(&file).unwrap();
 }
+
+/// Every signal that ends the pager has it put the terminal back first, and say which it was.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_signal_puts_the_terminal_back_before_the_pager_exits() {
+    for (signal, status) in [("HUP", 129), ("INT", 130), ("QUIT", 131), ("TERM", 143)] {
+        // Sent from beside the pager once it is up; `-P $$` keeps it to this shell's own child.
+        let command =
+            format!("(sleep 1.5; pkill -{signal} -P $$ -x mdview) & '{BIN}' --mouse '{README}'; echo \"status=$?\"");
+        session(12, &command, &[b"", b"", b"", b""], |screen| {
+            expect(screen.contains("\x1b[?1049h"), "the pager never opened")?;
+            expect(screen.contains("\x1b[?1000l"), "the mouse was not released")?;
+            // Leaving the alternate screen and showing the cursor are the last things it does.
+            expect(
+                screen.contains(&format!("\x1b[?1049l\x1b[?25hstatus={status}")),
+                "not restored, or not that status",
+            )
+        });
+    }
+}
+
+/// With an interactive shell, as it takes one to notice that a job has stopped.
+#[cfg(target_os = "macos")]
+#[test]
+fn ctrl_z_gives_the_terminal_to_the_shell_until_fg() {
+    let page = format!("'{BIN}' '{README}'\r");
+    session(
+        12,
+        "HISTFILE=/dev/null bash --norc --noprofile -i",
+        &[
+            page.as_bytes(),
+            b"",
+            b"\x1a",
+            b"stty -a\r",
+            b"fg\r",
+            b"",
+            b"q",
+            b"exit\r",
+        ],
+        |screen| {
+            let (_, stopped) = screen.split_once("\x1b[?1049l").ok_or("never left the pager")?;
+            let (shell, resumed) = stopped.split_once("\x1b[?1049h").ok_or("never came back")?;
+            expect(shell.starts_with("\x1b[?25h"), "the cursor stayed hidden")?;
+            expect(
+                shell.contains("icanon") && !shell.contains("-icanon"),
+                "the shell got a raw terminal",
+            )?;
+            expect(resumed.contains("\x1b[7m mdview "), "not drawn again")
+        },
+    );
+}
+
+/// A stop that mdview has no say in: the shell may change the terminal before continuing it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_pager_stopped_and_continued_from_outside_takes_the_terminal_again() {
+    let command = format!(
+        "(sleep 1.5; pkill -STOP -P $$ -x mdview; sleep 0.5; pkill -CONT -P $$ -x mdview) & '{BIN}' '{README}'"
+    );
+    session(12, &command, &[b"", b"", b"", b"", b"q"], |screen| {
+        expect(screen.matches("\x1b[?1049h").count() == 2, "not entered again")
+    });
+}
