@@ -322,7 +322,9 @@ impl Pager {
                 changed || found_again
             }
             Err(e) => {
-                let lost = Some(format!("{}: {e}", document.name));
+                let reason = e.to_string();
+                let name = document.name.clone();
+                let lost = Some(format!("{}: {reason}", self.short_name(&name)));
                 let news = self.lost != lost;
                 self.lost = lost;
                 news
@@ -854,13 +856,25 @@ impl Pager {
         let Some(document) = self.documents.get(self.current) else {
             return String::new();
         };
+        let name = self.short_name(&document.name);
         if self.documents.len() > 1 {
-            format!("{} ({}/{})  ", document.name, self.current + 1, self.documents.len())
+            format!("{name} ({}/{})  ", self.current + 1, self.documents.len())
         } else if document.path.is_some() {
-            format!("{}  ", document.name)
+            format!("{name}  ")
         } else {
             String::new()
         }
+    }
+
+    /// The end of a long path, so that it leaves room for the rest of the status bar.
+    fn short_name<'a>(&self, name: &'a str) -> Cow<'a, str> {
+        let room = usize::from(self.term_width / 2).max(16);
+        if visible_width(name) <= room {
+            return Cow::Borrowed(name);
+        }
+        let mut tails = name.char_indices().filter_map(|(at, _)| name.get(at..));
+        let tail = tails.find(|tail| visible_width(tail) < room).unwrap_or_default();
+        Cow::Owned(format!("…{tail}"))
     }
 }
 
@@ -1527,6 +1541,22 @@ mod tests {
         std::fs::write(dir.path("a.md"), "newer").unwrap();
         assert!(!p.check_file());
         assert!(screen(&p).contains("old"));
+    }
+
+    #[test]
+    fn a_long_path_is_cut_at_the_front_to_leave_room_for_the_rest() {
+        let name = format!("/{}/notes.md", "deep/".repeat(20));
+        let p = showing(5, vec![file(&name, "x")]);
+        let status = p.status();
+        assert!(
+            status.contains("…") && status.contains("/notes.md  1/1  100%"),
+            "{status}"
+        );
+        assert!(
+            visible_width(&p.file_label()) <= usize::from(p.term_width / 2).max(16) + 2,
+            "{status}"
+        );
+        assert_eq!(p.short_name("short.md"), "short.md");
     }
 
     #[test]

@@ -304,3 +304,34 @@ fn a_short_document_is_printed_without_the_pager() {
         expect(screen.contains("item60"), "not printed")
     });
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_search_typed_at_the_terminal_jumps_and_highlights() {
+    session(
+        12,
+        &format!("seq -f '- item%g' 1 60 | '{BIN}'"),
+        &[b"/item42", b"\r", b"q"],
+        |screen| {
+            expect(screen.contains("\x1b[7mitem42\x1b[27m"), "no match highlighted")?;
+            expect(screen.contains("line 1 of 1"), "nothing said about the match")
+        },
+    );
+}
+
+/// Following waits for keys with a time limit, which the terminal's event source must honour.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_followed_file_is_shown_again_without_a_key_being_pressed() {
+    let file = std::env::temp_dir().join(format!("mdview-follow-{}.md", std::process::id()));
+    let path = file.display();
+    // Written to once the pager has been up for a while; a short one must still page.
+    let command =
+        format!("echo before > '{path}'; (sleep 1; echo; echo afterwards) >> '{path}' & '{BIN}' --follow '{path}'");
+    session(12, &command, &[b"", b"", b"", b"q"], |screen| {
+        expect(screen.contains("\x1b[?1049h"), "the pager never opened")?;
+        expect(screen.contains("following"), "not said to be following")?;
+        expect(screen.contains("afterwards"), "the change was not shown")
+    });
+    std::fs::remove_file(&file).unwrap();
+}

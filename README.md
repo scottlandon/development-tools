@@ -11,7 +11,7 @@ Each tool lives in its own crate under [`tools/`](tools) and ships as a standalo
 | Tool | What it does |
 |------|--------------|
 | [`cc-usage`](tools/cc-usage) | A responsive terminal UI for your daily [Claude Code](https://claude.com/claude-code) token usage and API-equivalent cost: daily chart and table, per-model / per-project / per-session breakdowns, and a live tokens-per-minute graph. It re-flows to whatever size pane you run it in. |
-| [`mdview`](tools/mdview) | A terminal markdown renderer and pager: pipe markdown in and read it with colours and syntax-highlighted code blocks. |
+| [`mdview`](tools/mdview) | A terminal markdown renderer and pager: read markdown files or piped markdown with colours, syntax-highlighted code blocks, search and heading navigation. |
 
 ![cc-usage showing a daily cost chart and table](tools/cc-usage/docs/daily.png)
 
@@ -59,8 +59,8 @@ folder names and a fast-mode yes/no flag per message, writes no files, and makes
 enforce this.
 [Details and a way to verify it yourself](tools/cc-usage/README.md#what-it-reads-exactly).
 
-`mdview` reads markdown from standard input and writes to your terminal; it writes no files and makes no network
-connections.
+`mdview` reads only standard input and the files you name on its command line, and writes to your terminal; it writes
+no files and makes no network connections.
 
 ## Repository layout
 
