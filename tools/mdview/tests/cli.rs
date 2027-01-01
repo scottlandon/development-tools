@@ -37,7 +37,7 @@ fn prints_without_a_pager_when_stdout_is_not_a_terminal() {
         assert!(text.contains(expected), "missing {expected:?} in {text:?}");
     }
     assert!(!text.contains("\x1b[?1049h"), "entered the alternate screen");
-    assert!(!text.contains("to enter command"), "drew the pager's status bar");
+    assert!(!text.contains("h for help"), "drew the pager's status bar");
 }
 
 fn printed(args: &[&str], env: &[(&str, &str)]) -> String {
@@ -74,34 +74,18 @@ fn links_are_clickable_only_when_asked_for_or_on_a_terminal() {
 }
 
 #[test]
-fn the_theme_is_chosen_by_flag_or_environment() {
-    let dark = printed(&["--color=always"], &[]);
-    let light = printed(&["--color=always", "--theme=light"], &[]);
-    assert_ne!(dark, light);
-    assert_eq!(printed(&["--color=always"], &[("MDVIEW_THEME", "light")]), light);
-    assert_eq!(
-        printed(&["--color=always", "--theme", "dark"], &[("MDVIEW_THEME", "light")]),
-        dark
-    );
-
-    let out = run_with(&[], &[("MDVIEW_THEME", "blue")], SAMPLE);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("MDVIEW_THEME"));
-}
-
-#[test]
-fn a_bad_flag_value_is_a_usage_error() {
-    for args in [
-        &["--color=sometimes"][..],
-        &["--color"],
-        &["--colour=never"],
-        &["--links=maybe"],
-        &["--theme=blue"],
+fn a_bad_flag_or_value_is_a_usage_error_rather_than_a_wait_on_stdin() {
+    for (args, message) in [
+        (&["--color=sometimes"][..], "not `sometimes`"),
+        (&["--color"], "--color needs a value"),
+        (&["--colour=never"], "unexpected argument `--colour=never`"),
+        (&["--links=maybe"], "not `maybe`"),
     ] {
         let out = run(args, SAMPLE);
         assert_eq!(out.status.code(), Some(2), "{args:?}");
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("Usage:"), "{args:?}");
+        assert_eq!(stdout(&out), "");
+        let error = stderr(&out);
+        assert!(error.contains(message) && error.contains("Usage:"), "{args:?}: {error}");
     }
 }
 
@@ -142,18 +126,6 @@ fn version_and_help() {
         String::from_utf8(help.stdout)
             .unwrap()
             .contains("Usage: mdview [OPTIONS] [FILE...]")
-    );
-}
-
-#[test]
-fn an_unexpected_argument_is_an_error_rather_than_a_wait_on_stdin() {
-    let out = run(&["--nosuch"], "");
-    assert_eq!(out.status.code(), Some(2));
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
-    assert!(
-        String::from_utf8(out.stderr)
-            .unwrap()
-            .contains("unexpected argument `--nosuch`")
     );
 }
 

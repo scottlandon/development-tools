@@ -59,6 +59,11 @@ fn every_theme_is_taken_by_flag_and_by_variable() {
         );
         assert_eq!(printed(&["--color=always"], &[("MDVIEW_THEME", name)]), flagged);
     }
+    // The flag wins over the variable.
+    assert_eq!(
+        printed(&["--color=always", "--theme", "dark"], &[("MDVIEW_THEME", "light")]),
+        printed(&["--color=always"], &[])
+    );
     assert_ne!(
         printed(&["--color=always", "--theme=solarized-dark"], &[]),
         printed(&["--color=always", "--theme=solarized-light"], &[])
@@ -77,6 +82,11 @@ fn an_unknown_theme_is_a_usage_error_that_lists_them() {
         assert_eq!(out.status.code(), Some(2), "{args:?} {env:?}");
         assert!(out.stdout.is_empty(), "{out:?}");
         let error = String::from_utf8_lossy(&out.stderr);
+        let source = if env.is_empty() { "--theme" } else { "MDVIEW_THEME" };
+        assert!(
+            error.contains(&format!("{source} takes")) && error.contains("Usage:"),
+            "{error}"
+        );
         assert!(
             error.contains("takes auto, dark, light, solarized-dark or solarized-light"),
             "{error}"

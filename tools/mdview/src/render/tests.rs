@@ -173,6 +173,7 @@ fn a_wrapped_heading_has_a_rule_as_wide_as_its_widest_row() {
     }
     assert_eq!(narrow("> # Quoted heading"), ["│ Quoted heading", "│ ══════════════"]);
     assert_eq!(lines("- item\n\n  ## In it"), ["• item", "  In it", "  ─────"]);
+    assert_eq!(narrow("## 漢字"), ["漢字", "────"]);
 }
 
 #[test]
@@ -337,7 +338,7 @@ fn a_table_too_wide_for_its_quotation_or_list_is_narrowed_inside_it() {
 }
 
 #[test]
-fn links_show_their_address_and_images_their_source() {
+fn links_show_their_address() {
     assert_eq!(
         lines("see [the site](https://example.com) now"),
         ["see the site (https://example.com) now"]
@@ -839,15 +840,6 @@ fn wide_characters_take_two_columns() {
         narrow("🎉🎉🎉 party 🎉🎉🎉 party time"),
         ["🎉🎉🎉 party 🎉🎉🎉", "party time"]
     );
-}
-
-#[test]
-fn headings_wrap_and_their_rules_match_them() {
-    assert_eq!(
-        narrow("## A heading too long to fit"),
-        ["A heading too long", "to fit", "──────────────────"]
-    );
-    assert_eq!(narrow("## 漢字"), ["漢字", "────"]);
 }
 
 #[test]
