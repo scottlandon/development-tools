@@ -18,7 +18,8 @@ Usage: mdview [OPTIONS] [FILE...]
 With no FILE, or for a FILE of -, reads standard input. -- ends the options.
 
 In a terminal it opens a pager: j/k, arrows, PgUp/PgDn, Home/End scroll; q quits.
-When standard output is not a terminal, the rendered text is printed instead.
+A single document short enough for the screen is printed instead, as it is when
+standard output is not a terminal.
 
 Options:
       --color=WHEN  auto (default), always or never. auto colours only a terminal,
@@ -28,6 +29,8 @@ Options:
                     known not to support them
       --theme=NAME  dark (default) or light, to suit your terminal's background.
                     MDVIEW_THEME sets it too
+      --pager       Open the pager even for a document that fits on the screen
+  -P, --no-pager    Never open the pager
   -h, --help        Print this help
   -V, --version     Print the version
 ";
@@ -52,12 +55,23 @@ impl When {
     }
 }
 
+/// When to open the pager in a terminal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Paging {
+    /// Unless there is a single document that fits on the screen.
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
 /// The files and flags given for viewing documents.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Args {
     color: When,
     links: When,
     theme: Option<Theme>,
+    pub(crate) paging: Paging,
     files: Vec<OsString>,
 }
 
@@ -172,6 +186,8 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
                 .ok_or_else(|| format!("{flag} needs a value"))
         };
         match flag {
+            "--pager" if inline.is_none() => parsed.paging = Paging::Always,
+            "-P" | "--no-pager" if inline.is_none() => parsed.paging = Paging::Never,
             "-h" | "--help" if inline.is_none() => return Ok(Command::Help),
             "-V" | "--version" if inline.is_none() => return Ok(Command::Version),
             "--color" => parsed.color = When::parse(flag, &value()?)?,
@@ -294,6 +310,17 @@ mod tests {
     fn help_and_version_are_recognised() {
         assert_eq!(command(&["--color=never", "-h"]), Ok(Command::Help));
         assert_eq!(command(&["--version"]), Ok(Command::Version));
+    }
+
+    #[test]
+    fn paging_is_automatic_until_a_flag_says_otherwise() {
+        assert_eq!(view(&[]).paging, Paging::Auto);
+        assert_eq!(view(&["--pager"]).paging, Paging::Always);
+        assert_eq!(view(&["--no-pager"]).paging, Paging::Never);
+        assert_eq!(view(&["-P"]).paging, Paging::Never);
+        // The last one wins.
+        assert_eq!(view(&["-P", "--pager"]).paging, Paging::Always);
+        assert!(command(&["--pager=yes"]).is_err());
     }
 
     #[test]

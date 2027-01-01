@@ -9,7 +9,7 @@ mod table;
 mod theme;
 mod wrap;
 
-use args::{Args, Command, Environment, USAGE};
+use args::{Args, Command, Environment, Paging, USAGE};
 use crossterm::terminal;
 use pager::Pager;
 use source::Document;
@@ -71,11 +71,20 @@ fn view(args: &Args, options: render::Options) -> ExitCode {
     }
     // The pager hides what was just printed, so it repeats the first complaint.
     let notice = failures.into_iter().next();
-    exit_code(show(documents, inputs.len() > 1, notice, options), all_read)
+    exit_code(
+        show(args.paging, documents, inputs.len() > 1, notice, options),
+        all_read,
+    )
 }
 
 /// Shows the documents, laid out for the terminal's width rather than the one in `options`.
-fn show(documents: Vec<Document>, several: bool, notice: Option<String>, options: render::Options) -> io::Result<()> {
+fn show(
+    paging: Paging,
+    documents: Vec<Document>,
+    several: bool,
+    notice: Option<String>,
+    options: render::Options,
+) -> io::Result<()> {
     // Some pseudo-terminals report a size of zero, which is as good as not knowing it.
     let (term_width, term_height) = terminal::size()
         .ok()
@@ -86,8 +95,17 @@ fn show(documents: Vec<Document>, several: bool, notice: Option<String>, options
         ..options
     };
 
+    // Like `less -F`: what can be seen at once needs no pager.
+    let short = || -> io::Result<bool> {
+        let [document] = documents.as_slice() else {
+            return Ok(false);
+        };
+        let lines = render::render_lines(&document.text, &options)?.lines;
+        Ok(!several && pager::fits_screen(&lines, term_width, term_height))
+    };
+
     // When piped, stream directly without the pager
-    if !io::stdout().is_terminal() {
+    if !io::stdout().is_terminal() || paging == Paging::Never || (paging == Paging::Auto && short()?) {
         return print(&documents, several, &options, &mut io::stdout().lock());
     }
 

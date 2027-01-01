@@ -2,7 +2,7 @@
 
 use crate::render::Rendered;
 use crate::source::Document;
-use crate::wrap::truncate;
+use crate::wrap::{truncate, visible_width};
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::style::{Attribute, SetAttribute};
@@ -35,6 +35,16 @@ impl Drop for TerminalGuard {
 enum Mode {
     Normal,
     Command,
+}
+
+/// Whether printing `lines` would leave all of them on a screen of this size, with a row to spare
+/// for the prompt. A line too wide for the screen takes as many rows as the terminal wraps it over.
+pub(crate) fn fits_screen(lines: &[String], width: u16, height: u16) -> bool {
+    let rows: usize = lines
+        .iter()
+        .map(|line| visible_width(line).div_ceil(usize::from(width).max(1)).max(1))
+        .sum();
+    rows < usize::from(height)
 }
 
 /// Renders a document as lines for a terminal of the given width.
@@ -549,6 +559,19 @@ mod tests {
         assert!(!shown.contains("01234567"), "{shown:?}");
         // The status bar too.
         assert!(shown.contains(" mdview\x1b[0m\x1b[7m›"), "{shown:?}");
+    }
+
+    #[test]
+    fn a_document_fits_if_it_leaves_a_row_of_the_screen_free() {
+        let lines = |n: usize| vec!["x".to_string(); n];
+        assert!(fits_screen(&lines(0), 80, 5));
+        assert!(fits_screen(&lines(4), 80, 5));
+        assert!(!fits_screen(&lines(5), 80, 5));
+        // Blank lines take a row, and long ones several.
+        assert!(fits_screen(&[String::new(), "x".repeat(20)], 10, 4));
+        assert!(!fits_screen(&[String::new(), "x".repeat(21)], 10, 4));
+        // Styling takes no room.
+        assert!(fits_screen(&[format!("\x1b[1m{}\x1b[0m", "x".repeat(10))], 10, 2));
     }
 
     #[test]

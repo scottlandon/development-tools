@@ -49,6 +49,11 @@ mdview README.md > out.txt                      # not a terminal: print plain te
 mdview --color=always README.md | less -R       # keep the colours through a pipe
 ```
 
+### The pager
+
+In a terminal, mdview opens a full-screen pager, unless there is a single input that fits on the screen, which it
+prints and leaves (like `less -F`). `--pager` opens the pager anyway, and `--no-pager` (`-P`) never does.
+
 ### Files
 
 Files are opened for reading only. With no file, or for `-`, mdview reads standard input; `--` ends the options, for a
@@ -71,6 +76,8 @@ Printed text is wrapped to the terminal's width, or to 80 columns if there is no
 | `--color=auto\|always\|never` | `auto` (default) colours only when standard output is a terminal and `NO_COLOR` is unset or empty. Without colour there are no escape sequences at all, and the layout is the same. `always` wins over `NO_COLOR`. |
 | `--links=auto\|always\|never` | Clickable links ([OSC 8](https://gist.github.com/egmontkob/eb114294efbcd5adb1944c9f3cb5feda)). Needs colour. |
 | `--theme=dark\|light` | Match your terminal's background. Default `dark`. The `MDVIEW_THEME` environment variable sets it too; the flag wins. |
+| `--pager` | Use the pager even for a document that fits on the screen. |
+| `-P`, `--no-pager` | Never use the pager: print and exit. |
 | `-h`, `--help` / `-V`, `--version` | Print help or the version. |
 
 A value can also be given as the next argument (`--color never`). An unknown option or value is an error (exit

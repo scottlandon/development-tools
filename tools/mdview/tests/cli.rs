@@ -106,6 +106,14 @@ fn a_bad_flag_value_is_a_usage_error() {
 }
 
 #[test]
+fn asking_for_no_pager_or_the_pager_changes_nothing_in_a_pipe() {
+    let piped = printed(&[], &[]);
+    for args in [["--no-pager"], ["-P"], ["--pager"]] {
+        assert_eq!(printed(&args, &[]), piped, "{args:?}");
+    }
+}
+
+#[test]
 fn version_and_help() {
     let version = run(&["--version"], "");
     assert!(version.status.success());
@@ -189,59 +197,96 @@ fn a_missing_file_or_a_directory_is_reported_and_the_rest_shown() {
     }
 }
 
+/// What a terminal of `rows` by `cols` shows when `sh` runs `command` in it and `keys` are typed,
+/// each given time to arrive on its own. `command` must leave the shell to report on the terminal
+/// afterwards. The flag says whether it all ended of its own accord and successfully.
+#[cfg(target_os = "macos")]
+fn in_a_terminal(rows: u16, cols: u16, command: &str, keys: &[&[u8]]) -> (bool, String) {
+    use std::time::Duration;
+
+    let mut child = Command::new("script")
+        .args(["-q", "/dev/null", "sh", "-c"])
+        .arg(format!(
+            "stty rows {rows} cols {cols}; {command}; status=$?; stty -a; exit $status"
+        ))
+        .env_clear()
+        .env("TERM", "xterm-256color")
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for key in keys {
+        std::thread::sleep(Duration::from_millis(600));
+        // A pager that already gave up closes the pipe; the screen says why.
+        let _ = input.write_all(key).and_then(|()| input.flush());
+    }
+    std::thread::sleep(Duration::from_millis(600));
+    // A pager that never saw the q would otherwise hang the test run.
+    let exited = child.try_wait().unwrap().is_some();
+    if !exited {
+        child.kill().unwrap();
+    }
+    drop(input);
+    let out = child.wait_with_output().unwrap();
+    (exited && out.status.success(), stdout(&out))
+}
+
+/// Tries a terminal session until what it showed passes `check`, which returns what was wrong. A
+/// loaded machine can be slow to start the pager, so one failure is not enough.
+#[cfg(target_os = "macos")]
+fn session(rows: u16, command: &str, keys: &[&[u8]], check: impl Fn(&str) -> Result<(), String>) {
+    let mut last = String::new();
+    for _ in 0..3 {
+        let (ok, screen) = in_a_terminal(rows, 60, command, keys);
+        let restored = screen.contains("icanon") && !screen.contains("-icanon");
+        let left = screen.matches("\x1b[?1049h").count() == screen.matches("\x1b[?1049l").count();
+        match check(&screen) {
+            Ok(()) if ok && restored && left => return,
+            result => last = format!("ok={ok} restored={restored} left={left} {result:?}\n{screen:?}"),
+        }
+    }
+    panic!("terminal session didn't look right:\n{last}");
+}
+
+#[cfg(target_os = "macos")]
+fn expect(holds: bool, what: &str) -> Result<(), String> {
+    if holds { Ok(()) } else { Err(what.to_string()) }
+}
+
 /// The markdown arrives on stdin, so the pager has to take its keys from the terminal instead.
 /// crossterm's default event reader cannot do that on macOS, which this would catch.
 #[cfg(target_os = "macos")]
 #[test]
 fn the_pager_reads_keys_from_the_terminal_when_stdin_is_a_pipe() {
-    use std::time::Duration;
+    // End, then q.
+    session(
+        12,
+        &format!("seq -f '- item%g' 1 60 | '{BIN}'"),
+        &[b"\x1b[F", b"q"],
+        |screen| {
+            expect(screen.contains("\x1b[?1049h"), "the pager never opened")?;
+            expect(screen.contains("item60") && screen.contains("100%"), "did not scroll")
+        },
+    );
+}
 
-    let attempt = || {
-        let mut child = Command::new("script")
-            .args(["-q", "/dev/null", "sh", "-c"])
-            .arg(format!(
-                "stty rows 12 cols 60; seq -f '- item%g' 1 60 | '{BIN}'; status=$?; stty -a; exit $status"
-            ))
-            .env_clear()
-            .env("TERM", "xterm-256color")
-            .env("PATH", "/usr/bin:/bin")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut keys = child.stdin.take().unwrap();
-        // End, then q, each given time to arrive on its own.
-        for key in [&b"\x1b[F"[..], b"q"] {
-            std::thread::sleep(Duration::from_millis(600));
-            // A pager that already gave up closes the pipe; the screen below says why.
-            let _ = keys.write_all(key).and_then(|()| keys.flush());
-        }
-        std::thread::sleep(Duration::from_millis(600));
-        // A pager that never saw the q would otherwise hang the test run.
-        let exited = child.try_wait().unwrap().is_some();
-        if !exited {
-            child.kill().unwrap();
-        }
-        drop(keys);
-        let out = child.wait_with_output().unwrap();
-        (
-            exited && out.status.success(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-        )
-    };
-
-    // A loaded machine can be slow to start the pager; allow a couple of tries before failing.
-    let mut last = String::new();
-    for _ in 0..3 {
-        let (ok, screen) = attempt();
-        let entered = screen.contains("\x1b[?1049h");
-        let left = screen.contains("\x1b[?1049l");
-        let scrolled = screen.contains("item60") && screen.contains("100%");
-        let restored = screen.contains("icanon") && !screen.contains("-icanon");
-        if ok && entered && left && scrolled && restored {
-            return;
-        }
-        last = format!("ok={ok} entered={entered} left={left} scrolled={scrolled} restored={restored}\n{screen:?}");
-    }
-    panic!("pager session didn't look right:\n{last}");
+#[cfg(target_os = "macos")]
+#[test]
+fn a_short_document_is_printed_without_the_pager() {
+    let short = format!("seq -f '- item%g' 1 5 | '{BIN}'");
+    session(12, &short, &[], |screen| {
+        expect(!screen.contains("\x1b[?1049h"), "entered the alternate screen")?;
+        expect(screen.contains("item5"), "not printed")
+    });
+    // Unless the pager is asked for.
+    session(12, &format!("{short} --pager"), &[b"q"], |screen| {
+        expect(screen.contains("\x1b[?1049h"), "the pager never opened")
+    });
+    // Nor does a long one open it when told not to.
+    session(12, &format!("seq -f '- item%g' 1 60 | '{BIN}' -P"), &[], |screen| {
+        expect(!screen.contains("\x1b[?1049h"), "entered the alternate screen")?;
+        expect(screen.contains("item60"), "not printed")
+    });
 }
