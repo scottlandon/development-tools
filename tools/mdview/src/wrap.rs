@@ -235,6 +235,8 @@ pub(crate) struct Wrapper<W> {
     lead: usize,
     style: Style,
     preformatted: bool,
+    /// The spaces the next line starts with are to be dropped.
+    trim: bool,
     widest: usize,
 }
 
@@ -251,6 +253,7 @@ impl<W: Write> Wrapper<W> {
             lead: 0,
             style: Style::default(),
             preformatted: false,
+            trim: false,
             widest: 0,
         }
     }
@@ -287,6 +290,11 @@ impl<W: Write> Wrapper<W> {
     /// Preformatted lines are prefixed but never broken.
     pub(crate) fn set_preformatted(&mut self, preformatted: bool) {
         self.preformatted = preformatted;
+    }
+
+    /// Drops the spaces at the start of the next line, as after a break made in the middle of text.
+    pub(crate) fn trim_next_line(&mut self) {
+        self.trim = true;
     }
 
     /// Whether nothing visible has been written to the current line.
@@ -358,6 +366,7 @@ impl<W: Write> Wrapper<W> {
 
     fn end_line(&mut self) -> io::Result<()> {
         let bytes = std::mem::take(&mut self.line);
+        let trim = std::mem::take(&mut self.trim);
         let line = String::from_utf8_lossy(&bytes);
         let prefix = self.prefix.take().unwrap_or_else(|| self.current_prefix());
         let lead = std::mem::take(&mut self.lead);
@@ -386,7 +395,7 @@ impl<W: Write> Wrapper<W> {
         for token in lead {
             row.push(token, &mut self.style);
         }
-        self.wrap(row, &prefix, &body)
+        self.wrap(row, &prefix, &body, trim)
     }
 
     /// Takes note of the styling changes in text that is not copied through token by token.
@@ -398,12 +407,14 @@ impl<W: Write> Wrapper<W> {
         }
     }
 
-    /// Fills rows with the words of `body`, starting after whatever `row` already holds.
-    fn wrap(&mut self, mut row: Row, prefix: &Prefix, body: &[Token]) -> io::Result<()> {
+    /// Fills rows with the words of `body`, starting after whatever `row` already holds. With
+    /// `trim`, spaces before the first word are dropped.
+    fn wrap(&mut self, mut row: Row, prefix: &Prefix, body: &[Token], trim: bool) -> io::Result<()> {
         // Continuation lines align under the lead, unless that would leave too little room.
         let indent = (row.col - row.start).min(self.width.saturating_sub(prefix.width) / 2);
         let mut gap = Vec::new();
-        let mut wrapped = false;
+        // Whether the spaces before the first word of a row are to be dropped.
+        let mut wrapped = trim;
         let mut i = 0;
         while i < body.len() {
             if !matches!(body[i], Token::Glyph(..)) {

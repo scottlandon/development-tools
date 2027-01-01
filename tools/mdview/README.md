@@ -113,7 +113,8 @@ An unrecognised terminal without OSC 8 support would show only the words; `--lin
   they are cut off at the right edge, marked with `›`, and there is no sideways scrolling.
 - Table cells are cut, not wrapped: widen the terminal to read the rest. An address after a link in a cell can
   be cut off with it.
-- Inline HTML is dropped (including `<br>`); blocks of HTML are shown as they are written.
+- HTML is not interpreted. `<br>` starts a new line (it is a space in headings and table cells); every other tag,
+  comment or block of HTML is shown as it is written, dimmed.
 - Images are not displayed, only labelled.
 - Bidirectional and other invisible Unicode formatting characters are not flagged, so don't rely on mdview to show
   you exactly what a hostile file contains.

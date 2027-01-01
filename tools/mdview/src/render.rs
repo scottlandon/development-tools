@@ -256,8 +256,37 @@ impl Renderer {
             Event::FootnoteReference(label) => {
                 self.colored(out, self.palette.muted, &format!("[^{label}]"))?;
             }
-            Event::Html(html) => self.put(out, &html)?,
+            Event::InlineHtml(html) => self.inline_html(&html, out)?,
+            Event::Html(html) => self.html_block(&html, out)?,
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// HTML among the words: `<br>` ends the line, and anything else is shown as it is written.
+    fn inline_html<W: Write>(&mut self, html: &str, out: &mut Wrapper<W>) -> io::Result<()> {
+        if !is_line_break(html) {
+            // A tag may run over two lines, which is not a break in the text.
+            return self.colored(out, self.palette.muted, &html.replace('\n', " "));
+        }
+        if self.held.is_some() {
+            return self.put(out, " ");
+        }
+        writeln!(out)?;
+        out.trim_next_line();
+        Ok(())
+    }
+
+    /// A line or more of a block of HTML, shown as it is written.
+    fn html_block<W: Write>(&mut self, html: &str, out: &mut Wrapper<W>) -> io::Result<()> {
+        for line in html.split_inclusive('\n') {
+            let text = line.trim_end_matches('\n');
+            if !text.is_empty() {
+                self.colored(out, self.palette.muted, text)?;
+            }
+            if line.ends_with('\n') {
+                self.put(out, "\n")?;
+            }
         }
         Ok(())
     }
@@ -544,6 +573,7 @@ impl Renderer {
         match event {
             Event::Text(text) | Event::Code(text) => image.alt.push_str(text),
             Event::SoftBreak | Event::HardBreak => image.alt.push(' '),
+            Event::InlineHtml(html) if is_line_break(html) => image.alt.push(' '),
             Event::Start(Tag::Image { .. }) => image.depth += 1,
             Event::End(TagEnd::Image) if image.depth > 0 => image.depth -= 1,
             Event::End(TagEnd::Image) => {
@@ -697,6 +727,13 @@ impl Renderer {
 
         writeln!(out, "{}", self.sgr("0"))
     }
+}
+
+/// Whether `html` is a `<br>` tag, closed or not.
+fn is_line_break(html: &str) -> bool {
+    html.strip_prefix('<')
+        .and_then(|h| h.strip_suffix('>'))
+        .is_some_and(|tag| tag.strip_suffix('/').unwrap_or(tag).trim_end().eq_ignore_ascii_case("br"))
 }
 
 /// `url` as it goes in a hyperlink, or nothing if it shouldn't be clickable.
@@ -1175,6 +1212,39 @@ mod tests {
         // Between two rules further down.
         let out = plain("intro\n\n---\nkept\n---\n\n+++\nalso\n+++\n");
         assert!(out.contains("kept") && out.contains("also"), "{out:?}");
+    }
+
+    #[test]
+    fn br_breaks_the_line_however_it_is_written() {
+        for tag in ["<br>", "<br/>", "<br />", "<BR>"] {
+            assert_eq!(lines(&format!("Term{tag}inline")), ["Term", "inline"], "{tag}");
+            // Nor does the space around it indent the new line.
+            assert_eq!(lines(&format!("Term {tag} inline")), ["Term", "inline"], "{tag}");
+            assert_eq!(lines(&format!("Term{tag}\ninline")), ["Term", "inline"], "{tag}");
+        }
+        assert_eq!(lines("- one<br>two"), ["• one", "  two"]);
+        assert_eq!(lines("> one<br>two"), ["│ one", "│ two"]);
+        assert_eq!(plain("a<br><br>b"), "a\n\nb\n");
+        // Where there is only one line, it is a space.
+        assert_eq!(lines("### one<br>two"), ["### one two"]);
+        assert_eq!(lines("| a<br>b |\n|---|")[1], "│ a b │");
+        assert_eq!(lines("![a<br>b](p.png)"), ["[image: a b] (p.png)"]);
+    }
+
+    #[test]
+    fn other_html_is_shown_dimmed() {
+        assert_eq!(
+            lines("press <kbd>q</kbd> <!-- note --> now"),
+            ["press <kbd>q</kbd> <!-- note --> now"]
+        );
+        assert!(ansi("a <b>c</b>").contains("\x1b[38;5;8m<b>\x1b[39mc"));
+        assert_eq!(lines("<div>\n  text\n</div>"), ["<div>", "  text", "</div>"]);
+        for line in ansi("<div>\n  text\n</div>").lines() {
+            assert!(line.starts_with("\x1b[38;5;8m"), "{line:?}");
+        }
+        assert_eq!(lines("<brief>x</brief>")[0], "<brief>x</brief>");
+        // Link words made of HTML are still words, so the address is not lost.
+        assert_eq!(lines("[<i>x</i>](http://e.org)"), ["<i>x</i> (http://e.org)"]);
     }
 
     #[test]
