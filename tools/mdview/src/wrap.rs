@@ -4,8 +4,6 @@
 //! sequences as if the screen were endlessly wide; each finished line is then broken to fit, and
 //! every line that comes out sets up its own styling, so the pager can draw any one of them alone.
 
-use crossterm::execute;
-use crossterm::style::{Color, Print, ResetColor, SetForegroundColor};
 use std::borrow::Cow;
 use std::io::{self, Write};
 use unicode_segmentation::UnicodeSegmentation;
@@ -221,13 +219,12 @@ pub(crate) struct Wrapper<W> {
 }
 
 impl<W: Write> Wrapper<W> {
-    pub(crate) fn new(out: W, width: usize) -> io::Result<Self> {
-        let mut marker = Vec::new();
-        execute!(marker, SetForegroundColor(Color::DarkGrey), Print("│ "), ResetColor)?;
-        Ok(Wrapper {
+    /// `quote_marker` is what goes in front of a quoted line, two columns wide.
+    pub(crate) fn new(out: W, width: usize, quote_marker: String) -> Self {
+        Wrapper {
             out,
             width,
-            quote_marker: String::from_utf8_lossy(&marker).into_owned(),
+            quote_marker,
             containers: Vec::new(),
             line: Vec::new(),
             prefix: None,
@@ -235,7 +232,7 @@ impl<W: Write> Wrapper<W> {
             style: Style::default(),
             preformatted: false,
             widest: 0,
-        })
+        }
     }
 
     pub(crate) fn push_quote(&mut self) {
@@ -492,7 +489,7 @@ mod tests {
 
     fn layout(width: usize, text: &str) -> String {
         let mut out = Vec::new();
-        let mut wrapper = Wrapper::new(&mut out, width).unwrap();
+        let mut wrapper = Wrapper::new(&mut out, width, String::new());
         wrapper.write_all(text.as_bytes()).unwrap();
         wrapper.finish().unwrap();
         String::from_utf8(out).unwrap()

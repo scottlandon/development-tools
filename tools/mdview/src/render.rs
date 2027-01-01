@@ -1,10 +1,9 @@
 //! Markdown to styled terminal text.
 
 use crate::sanitize;
+use crate::theme::{self, Palette};
 use crate::wrap::Wrapper;
-use crossterm::execute;
-use crossterm::style::{Attribute, Color, ResetColor, SetAttribute, SetForegroundColor};
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Parser, Tag, TagEnd};
 use std::io::{self, Write};
 use std::sync::LazyLock;
 use syntect::easy::HighlightLines;
@@ -18,20 +17,34 @@ use unicode_width::UnicodeWidthStr;
 static HIGHLIGHT: LazyLock<(SyntaxSet, ThemeSet)> =
     LazyLock::new(|| (SyntaxSet::load_defaults_newlines(), ThemeSet::load_defaults()));
 
-/// Renders `markdown` to `out` as ANSI-styled text laid out for `width` columns: prose is wrapped,
+/// How to render a document.
+#[derive(Clone, Copy)]
+pub(crate) struct Options {
+    /// Style the output. Without it there are no escape sequences at all; the layout is the same.
+    pub(crate) color: bool,
+    /// The columns to lay out for.
+    pub(crate) width: usize,
+}
+
+/// Renders `markdown` to `out` as text laid out for `options.width` columns: prose is wrapped,
 /// rules and borders are sized to fit, and code is left as it is.
-pub(crate) fn render(markdown: &str, width: usize, out: &mut impl Write) -> io::Result<()> {
-    let opts =
-        Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+pub(crate) fn render(markdown: &str, options: &Options, out: &mut impl Write) -> io::Result<()> {
+    use pulldown_cmark::Options as Syntax;
+    let syntax =
+        Syntax::ENABLE_TABLES | Syntax::ENABLE_FOOTNOTES | Syntax::ENABLE_STRIKETHROUGH | Syntax::ENABLE_TASKLISTS;
     // CR and CR LF end lines too; left in, they would be spelled out as `^M`.
     let markdown = markdown.replace("\r\n", "\n").replace('\r', "\n");
-    let mut out = Wrapper::new(out, width)?;
+    let mut renderer = Renderer::new(*options);
+    let quote_bar = format!("{}│{} ", renderer.sgr(renderer.palette.muted), renderer.sgr("0"));
+    let mut out = Wrapper::new(out, options.width, quote_bar);
     // Nothing from the document reaches the renderer without being sanitised.
-    Renderer::new().render(Parser::new_ext(&markdown, opts).map(sanitize::event), &mut out)?;
+    renderer.render(Parser::new_ext(&markdown, syntax).map(sanitize::event), &mut out)?;
     out.finish()
 }
 
 struct Renderer {
+    options: Options,
+    palette: &'static Palette,
     list_stack: Vec<Option<u64>>,
     in_code_block: bool,
     code_block_lang: Option<String>,
@@ -44,8 +57,10 @@ struct Renderer {
 }
 
 impl Renderer {
-    fn new() -> Self {
+    fn new(options: Options) -> Self {
         Renderer {
+            options,
+            palette: &theme::DARK,
             list_stack: Vec::new(),
             in_code_block: false,
             code_block_lang: None,
@@ -56,6 +71,19 @@ impl Renderer {
             bold: false,
             italic: false,
         }
+    }
+
+    /// The escape sequence for the SGR `parameters`, or nothing when output is plain.
+    fn sgr(&self, parameters: &str) -> String {
+        if self.options.color {
+            format!("\x1b[{parameters}m")
+        } else {
+            String::new()
+        }
+    }
+
+    fn style<W: Write>(&self, out: &mut Wrapper<W>, parameters: &str) -> io::Result<()> {
+        out.write_all(self.sgr(parameters).as_bytes())
     }
 
     fn render<'a, I, W>(&mut self, parser: I, out: &mut Wrapper<W>) -> io::Result<()>
@@ -79,7 +107,7 @@ impl Renderer {
             // A heading is written in one go at its end, so a break inside it can only be a space.
             Event::HardBreak if self.heading_level.is_some() => self.heading_buf.push(' '),
             Event::HardBreak => writeln!(out)?,
-            Event::Rule => Self::horizontal_rule(out)?,
+            Event::Rule => self.horizontal_rule(out)?,
             Event::TaskListMarker(checked) => {
                 write!(out, "{} ", if checked { "☑" } else { "☐" })?;
                 // Wrapped text lines up after the box, not under it.
@@ -100,14 +128,14 @@ impl Renderer {
             }
             Tag::Strong => {
                 self.bold = true;
-                execute!(out, SetAttribute(Attribute::Bold))?;
+                self.style(out, "1")?;
             }
             Tag::Emphasis => {
                 self.italic = true;
-                execute!(out, SetAttribute(Attribute::Italic))?;
+                self.style(out, "3")?;
             }
             Tag::Strikethrough => {
-                execute!(out, SetAttribute(Attribute::CrossedOut))?;
+                self.style(out, "9")?;
             }
             Tag::CodeBlock(kind) => {
                 self.in_code_block = true;
@@ -119,14 +147,14 @@ impl Renderer {
                 writeln!(out)?;
                 out.set_preformatted(true);
                 let border_len = border_len(out);
-                execute!(out, SetForegroundColor(Color::DarkGrey))?;
+                self.style(out, self.palette.muted)?;
                 if let Some(lang) = &self.code_block_lang {
                     let bar = "─".repeat(border_len.saturating_sub(lang.width() + 3));
                     writeln!(out, "┌─ {lang} {bar}")?;
                 } else {
                     writeln!(out, "┌{}", "─".repeat(border_len))?;
                 }
-                execute!(out, ResetColor)?;
+                self.style(out, "0")?;
             }
             Tag::BlockQuote(_kind) => {
                 out.push_quote();
@@ -157,17 +185,17 @@ impl Renderer {
                 self.link_url = Some(dest_url.to_string());
             }
             Tag::Image { dest_url, title, .. } => {
-                execute!(out, SetForegroundColor(Color::DarkGrey))?;
+                self.style(out, self.palette.muted)?;
                 let label = if title.is_empty() {
                     dest_url.as_ref()
                 } else {
                     title.as_ref()
                 };
                 write!(out, "[image: {label}]")?;
-                execute!(out, ResetColor)?;
+                self.style(out, "0")?;
             }
             Tag::Table(_) => writeln!(out)?,
-            Tag::TableHead => execute!(out, SetAttribute(Attribute::Bold))?,
+            Tag::TableHead => self.style(out, "1")?,
             Tag::TableCell => {
                 let first = out.at_line_start();
                 write!(out, "│ ")?;
@@ -186,42 +214,42 @@ impl Renderer {
             TagEnd::Heading(level) => {
                 let text = std::mem::take(&mut self.heading_buf);
                 self.heading_level = None;
-                Self::render_heading(out, level, &text)?;
+                self.render_heading(out, level, &text)?;
             }
             TagEnd::Paragraph => {
                 writeln!(out, "\n")?;
             }
             TagEnd::Strong => {
                 self.bold = false;
-                execute!(out, SetAttribute(Attribute::NormalIntensity))?;
+                self.style(out, "22")?;
                 if self.italic {
-                    execute!(out, SetAttribute(Attribute::Italic))?;
+                    self.style(out, "3")?;
                 }
             }
             TagEnd::Emphasis => {
                 self.italic = false;
-                execute!(out, SetAttribute(Attribute::NoItalic))?;
+                self.style(out, "23")?;
                 if self.bold {
-                    execute!(out, SetAttribute(Attribute::Bold))?;
+                    self.style(out, "1")?;
                 }
             }
             TagEnd::Strikethrough => {
-                execute!(out, SetAttribute(Attribute::NotCrossedOut))?;
+                self.style(out, "29")?;
             }
             TagEnd::CodeBlock => {
                 self.in_code_block = false;
                 self.write_highlighted_code(out)?;
                 self.code_block_buf.clear();
                 let border_len = border_len(out);
-                execute!(out, SetForegroundColor(Color::DarkGrey))?;
+                self.style(out, self.palette.muted)?;
                 writeln!(out, "└{}", "─".repeat(border_len))?;
                 out.set_preformatted(false);
-                execute!(out, ResetColor)?;
+                self.style(out, "0")?;
                 writeln!(out)?;
             }
             TagEnd::BlockQuote(_kind) => {
                 out.pop();
-                execute!(out, ResetColor)?;
+                self.style(out, "0")?;
                 writeln!(out)?;
             }
             TagEnd::Item => out.pop(),
@@ -240,20 +268,20 @@ impl Renderer {
                         self.heading_buf.push(')');
                         return Ok(());
                     }
-                    execute!(out, SetForegroundColor(Color::DarkGrey))?;
+                    self.style(out, self.palette.muted)?;
                     write!(out, " ({url})")?;
-                    execute!(out, ResetColor)?;
+                    self.style(out, "0")?;
                     if self.bold {
-                        execute!(out, SetAttribute(Attribute::Bold))?;
+                        self.style(out, "1")?;
                     }
                     if self.italic {
-                        execute!(out, SetAttribute(Attribute::Italic))?;
+                        self.style(out, "3")?;
                     }
                 }
             }
             TagEnd::Table => writeln!(out)?,
             TagEnd::TableHead => {
-                execute!(out, SetAttribute(Attribute::NormalIntensity))?;
+                self.style(out, "22")?;
                 writeln!(out, "│")?;
             }
             TagEnd::TableRow => writeln!(out, "│")?,
@@ -280,6 +308,13 @@ impl Renderer {
         let lang = self.code_block_lang.take();
         let buf = std::mem::take(&mut self.code_block_buf);
 
+        if !self.options.color {
+            for line in buf.lines() {
+                writeln!(out, "  {line}")?;
+            }
+            return Ok(());
+        }
+
         let (syntax_set, theme_set) = &*HIGHLIGHT;
 
         let syntax = lang
@@ -287,7 +322,7 @@ impl Renderer {
             .and_then(|l| syntax_set.find_syntax_by_token(l))
             .unwrap_or_else(|| syntax_set.find_syntax_plain_text());
 
-        let theme = &theme_set.themes["base16-ocean.dark"];
+        let theme = &theme_set.themes[self.palette.syntax];
         let mut h = HighlightLines::new(syntax, theme);
 
         for line in LinesWithEndings::from(buf.as_str()) {
@@ -306,38 +341,40 @@ impl Renderer {
             self.heading_buf.push('`');
             return Ok(());
         }
-        execute!(out, SetForegroundColor(Color::Cyan))?;
+        self.style(out, self.palette.code)?;
         write!(out, "`{code}`")?;
-        execute!(out, ResetColor)?;
+        self.style(out, "0")?;
         if self.bold {
-            execute!(out, SetAttribute(Attribute::Bold))?;
+            self.style(out, "1")?;
         }
         if self.italic {
-            execute!(out, SetAttribute(Attribute::Italic))?;
+            self.style(out, "3")?;
         }
         Ok(())
     }
 
-    fn horizontal_rule<W: Write>(out: &mut Wrapper<W>) -> io::Result<()> {
-        execute!(out, SetForegroundColor(Color::DarkGrey))?;
+    fn horizontal_rule<W: Write>(&self, out: &mut Wrapper<W>) -> io::Result<()> {
+        self.style(out, self.palette.muted)?;
         let rule = "─".repeat(out.available().min(80));
         writeln!(out, "\n{rule}\n")?;
-        execute!(out, ResetColor)?;
+        self.style(out, "0")?;
         Ok(())
     }
 
-    fn render_heading<W: Write>(out: &mut Wrapper<W>, level: HeadingLevel, text: &str) -> io::Result<()> {
-        let (color, prefix, underline_char) = match level {
-            HeadingLevel::H1 => (Color::Magenta, "# ", Some('═')),
-            HeadingLevel::H2 => (Color::Cyan, "## ", Some('─')),
-            HeadingLevel::H3 => (Color::Green, "### ", None),
-            HeadingLevel::H4 => (Color::Yellow, "#### ", None),
-            HeadingLevel::H5 => (Color::Blue, "##### ", None),
-            HeadingLevel::H6 => (Color::Grey, "###### ", None),
+    fn render_heading<W: Write>(&self, out: &mut Wrapper<W>, level: HeadingLevel, text: &str) -> io::Result<()> {
+        let (prefix, underline_char) = match level {
+            HeadingLevel::H1 => ("# ", Some('═')),
+            HeadingLevel::H2 => ("## ", Some('─')),
+            HeadingLevel::H3 => ("### ", None),
+            HeadingLevel::H4 => ("#### ", None),
+            HeadingLevel::H5 => ("##### ", None),
+            HeadingLevel::H6 => ("###### ", None),
         };
+        let color = self.palette.headings[level as usize - 1];
 
         writeln!(out)?;
-        execute!(out, SetForegroundColor(color), SetAttribute(Attribute::Bold))?;
+        self.style(out, color)?;
+        self.style(out, "1")?;
 
         write!(out, "{prefix}")?;
         out.hang();
@@ -348,7 +385,7 @@ impl Renderer {
             writeln!(out, "{}", ch.to_string().repeat(width))?;
         }
 
-        execute!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+        self.style(out, "0")?;
         writeln!(out)?;
         Ok(())
     }
@@ -368,12 +405,19 @@ mod tests {
     /// For the wrapping tests.
     const NARROW: usize = 20;
 
-    /// The rendered bytes, styling included. Colour is forced on so `NO_COLOR` can't change the result.
-    fn ansi_at(markdown: &str, width: usize) -> String {
-        crossterm::style::force_color_output(true);
+    fn options(width: usize) -> Options {
+        Options { color: true, width }
+    }
+
+    fn rendered(markdown: &str, options: &Options) -> String {
         let mut out = Vec::new();
-        render(markdown, width, &mut out).unwrap();
+        render(markdown, options, &mut out).unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    /// The rendered bytes, styling included.
+    fn ansi_at(markdown: &str, width: usize) -> String {
+        rendered(markdown, &options(width))
     }
 
     fn ansi(markdown: &str) -> String {
@@ -772,6 +816,17 @@ ls
     }
 
     #[test]
+    fn without_colour_there_are_no_escapes_and_the_layout_is_the_same() {
+        for width in [12, NARROW, 80] {
+            for markdown in [EVERYTHING.to_string(), hostile()] {
+                let bare = rendered(&markdown, &Options { color: false, width });
+                assert!(!bare.contains('\x1b'), "{bare:?}");
+                assert_eq!(bare, strip(&ansi_at(&markdown, width)), "{width}");
+            }
+        }
+    }
+
+    #[test]
     fn no_line_is_wider_than_the_width() {
         for width in [12, NARROW, 33, 80] {
             for line in ansi_at(EVERYTHING, width).lines() {
@@ -785,7 +840,7 @@ ls
         for line in ansi_at(EVERYTHING, NARROW).lines() {
             // Laying a line out again closes any style it leaves open, which would change it.
             let mut again = Vec::new();
-            let mut wrapper = Wrapper::new(&mut again, 1000).unwrap();
+            let mut wrapper = Wrapper::new(&mut again, 1000, String::new());
             wrapper.write_all(line.as_bytes()).unwrap();
             wrapper.finish().unwrap();
             assert_eq!(String::from_utf8(again).unwrap(), line);

@@ -8,8 +8,15 @@ const BIN: &str = env!("CARGO_BIN_EXE_mdview");
 const SAMPLE: &str = include_str!("fixtures/sample.md");
 
 fn run(args: &[&str], stdin: &str) -> Output {
+    run_with(args, &[], stdin)
+}
+
+/// `run` with some environment variables set, and none of the developer's own that mdview reads.
+fn run_with(args: &[&str], env: &[(&str, &str)], stdin: &str) -> Output {
     let mut child = Command::new(BIN)
         .args(args)
+        .env_remove("NO_COLOR")
+        .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -32,6 +39,39 @@ fn prints_without_a_pager_when_stdout_is_not_a_terminal() {
     assert!(!text.contains("to enter command"), "drew the pager's status bar");
 }
 
+fn printed(args: &[&str], env: &[(&str, &str)]) -> String {
+    let out = run_with(args, env, SAMPLE);
+    assert!(out.status.success(), "{args:?} {env:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn colour_follows_the_flag_then_no_color_then_the_terminal() {
+    // Piped, so `auto` is plain.
+    let plain = printed(&[], &[]);
+    assert!(!plain.contains('\x1b'), "{plain:?}");
+    assert_eq!(printed(&["--color=auto"], &[]), plain);
+    assert_eq!(printed(&["--color=never"], &[]), plain);
+    assert_eq!(printed(&["--color", "never"], &[]), plain);
+    assert_eq!(printed(&[], &[("NO_COLOR", "1")]), plain);
+
+    let colored = printed(&["--color=always"], &[]);
+    assert!(colored.contains("\x1b["), "{colored:?}");
+    assert_eq!(printed(&["--color", "always"], &[]), colored);
+    // The flag is a clearer wish than the variable.
+    assert_eq!(printed(&["--color=always"], &[("NO_COLOR", "1")]), colored);
+}
+
+#[test]
+fn a_bad_flag_value_is_a_usage_error() {
+    for args in [&["--color=sometimes"][..], &["--color"], &["--colour=never"]] {
+        let out = run(args, SAMPLE);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Usage:"), "{args:?}");
+    }
+}
+
 #[test]
 fn version_and_help() {
     let version = run(&["--version"], "");
@@ -43,7 +83,11 @@ fn version_and_help() {
 
     let help = run(&["-h"], "");
     assert!(help.status.success());
-    assert!(String::from_utf8(help.stdout).unwrap().contains("Usage: mdview < FILE"));
+    assert!(
+        String::from_utf8(help.stdout)
+            .unwrap()
+            .contains("Usage: mdview [OPTIONS] < FILE")
+    );
 }
 
 #[test]
