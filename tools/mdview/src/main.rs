@@ -1,4 +1,5 @@
 use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::style::{Attribute, Color, ResetColor, SetAttribute, SetForegroundColor};
 use crossterm::terminal::{
     Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -6,110 +7,13 @@ use crossterm::terminal::{
 use crossterm::{execute, terminal};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::io::{self, IsTerminal, Read, Write};
+use std::ops::ControlFlow;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 
 type HighlightCtx = (SyntaxSet, ThemeSet);
-
-// ── TTY input (bypasses crossterm's mio/kqueue reader) ───────────────────────
-
-#[cfg(unix)]
-use std::os::unix::io::{AsRawFd, IntoRawFd, RawFd};
-
-/// When stdin is a pipe, dup /dev/tty onto fd 0 so crossterm's enable_raw_mode
-/// (which calls tcsetattr on fd 0) has a real tty to work with.
-#[cfg(unix)]
-fn reattach_tty() -> io::Result<()> {
-    if io::stdin().is_terminal() {
-        return Ok(());
-    }
-    let fd = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")?
-        .into_raw_fd();
-    unsafe {
-        if libc::dup2(fd, libc::STDIN_FILENO) == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        libc::close(fd);
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-enum Key {
-    Char(char),
-    Esc,
-    Enter,
-    Backspace,
-    Up,
-    Down,
-    PageUp,
-    PageDown,
-    Home,
-    End,
-    CtrlC,
-    Unknown,
-}
-
-/// Read one logical keypress from the tty. Escape sequences are consumed with a
-/// short select(2) timeout so a bare Esc key is still recognisable.
-#[cfg(unix)]
-fn read_key(tty: &mut std::fs::File) -> io::Result<Key> {
-    let mut b = [0u8; 1];
-    tty.read_exact(&mut b)?;
-    Ok(match b[0] {
-        0x03 => Key::CtrlC,
-        b'\r' | b'\n' => Key::Enter,
-        0x7F | 0x08 => Key::Backspace,
-        0x1B => {
-            if !tty_ready(tty.as_raw_fd(), 50) {
-                return Ok(Key::Esc);
-            }
-            let mut seq = [0u8; 8];
-            let mut n = 0;
-            while n < seq.len() && tty_ready(tty.as_raw_fd(), 10) {
-                let mut c = [0u8; 1];
-                if tty.read(&mut c).unwrap_or(0) == 0 {
-                    break;
-                }
-                seq[n] = c[0];
-                n += 1;
-                if matches!(c[0], b'A'..=b'Z' | b'a'..=b'z' | b'~') {
-                    break;
-                }
-            }
-            match &seq[..n] {
-                b"[A" | b"OA" => Key::Up,
-                b"[B" | b"OB" => Key::Down,
-                b"[5~" => Key::PageUp,
-                b"[6~" => Key::PageDown,
-                b"[H" | b"[1~" | b"OH" => Key::Home,
-                b"[F" | b"[4~" | b"OF" => Key::End,
-                _ => Key::Esc,
-            }
-        }
-        c if c.is_ascii() => Key::Char(c as char),
-        _ => Key::Unknown,
-    })
-}
-
-/// Returns true if fd has data to read within `ms` milliseconds.
-#[cfg(unix)]
-fn tty_ready(fd: RawFd, ms: i64) -> bool {
-    unsafe {
-        let mut set: libc::fd_set = std::mem::zeroed();
-        libc::FD_SET(fd, &mut set);
-        let mut tv = libc::timeval {
-            tv_sec: ms / 1000,
-            tv_usec: ((ms % 1000) * 1000) as libc::suseconds_t,
-        };
-        libc::select(fd + 1, &mut set, std::ptr::null_mut(), std::ptr::null_mut(), &mut tv) > 0
-    }
-}
 
 // ── Entry point ──────────────────────────────────────────────────────────────
 
@@ -156,6 +60,25 @@ fn run() -> io::Result<()> {
 
 // ── Pager ────────────────────────────────────────────────────────────────────
 
+/// Raw mode for as long as this lives. Dropping it puts the terminal back, whether the pager
+/// returned normally, failed or panicked.
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enable() -> io::Result<Self> {
+        enable_raw_mode()?;
+        Ok(TerminalGuard)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        // Nothing useful to do if restoring fails: we are already on the way out.
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+        let _ = disable_raw_mode();
+    }
+}
+
 enum Mode {
     Normal,
     Command,
@@ -183,24 +106,14 @@ impl Pager {
     }
 
     fn run(mut self) -> io::Result<()> {
-        #[cfg(unix)]
-        reattach_tty()?;
-
+        // Raw mode and key events go through /dev/tty when stdin is a pipe; crossterm handles that.
+        let _restore = TerminalGuard::enable()?;
         let mut out = io::stdout();
-        enable_raw_mode()?;
         execute!(out, EnterAlternateScreen, Hide)?;
-        let result = self.event_loop(&mut out);
-        let _ = execute!(out, LeaveAlternateScreen, Show);
-        let _ = disable_raw_mode();
-        result
+        self.event_loop(&mut out)
     }
 
     fn event_loop(&mut self, out: &mut impl Write) -> io::Result<()> {
-        // Open /dev/tty directly for key reading. This bypasses crossterm's
-        // mio/kqueue event reader, which fails to register tty fds on macOS.
-        #[cfg(unix)]
-        let mut tty = std::fs::OpenOptions::new().read(true).write(false).open("/dev/tty")?;
-
         loop {
             // Refresh size each iteration to handle terminal resizes
             if let Ok((w, h)) = terminal::size() {
@@ -210,40 +123,67 @@ impl Pager {
 
             self.draw(out)?;
 
-            #[cfg(unix)]
-            match read_key(&mut tty)? {
-                Key::Char(';') if matches!(self.mode, Mode::Normal) => {
-                    self.mode = Mode::Command;
-                }
-                Key::Char('q') if matches!(self.mode, Mode::Normal) => return Ok(()),
-                Key::Char('j') if matches!(self.mode, Mode::Normal) => self.scroll_by(1),
-                Key::Char('k') if matches!(self.mode, Mode::Normal) => self.scroll_by(-1),
-                Key::Up => self.scroll_by(-1),
-                Key::Down => self.scroll_by(1),
-                Key::PageUp => self.scroll_by(-(self.content_rows() as isize)),
-                Key::PageDown => self.scroll_by(self.content_rows() as isize),
-                Key::Home => self.scroll = 0,
-                Key::End => self.scroll = self.max_scroll(),
-                Key::CtrlC => return Ok(()),
-                Key::Char(c) if matches!(self.mode, Mode::Command) => self.cmd_buf.push(c),
-                Key::Backspace if matches!(self.mode, Mode::Command) => {
-                    self.cmd_buf.pop();
-                }
-                Key::Enter if matches!(self.mode, Mode::Command) => {
-                    let cmd = self.cmd_buf.trim().to_string();
-                    self.mode = Mode::Normal;
-                    self.cmd_buf.clear();
-                    if cmd == "q" || cmd == "quit" {
-                        return Ok(());
-                    }
-                }
-                Key::Esc if matches!(self.mode, Mode::Command) => {
-                    self.mode = Mode::Normal;
-                    self.cmd_buf.clear();
-                }
-                _ => {}
+            // Anything that isn't a key press (a resize, say) just redraws.
+            if let TermEvent::Key(key) = event::read()?
+                && key.kind != KeyEventKind::Release
+                && self.handle_key(key).is_break()
+            {
+                return Ok(());
             }
         }
+    }
+
+    /// Applies one key press; `Break` means quit.
+    fn handle_key(&mut self, key: KeyEvent) -> ControlFlow<()> {
+        let code = if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('c') => return ControlFlow::Break(()),
+                // What a terminal sends as ^H and ^J.
+                KeyCode::Char('h') => KeyCode::Backspace,
+                KeyCode::Char('j') => KeyCode::Enter,
+                _ => return ControlFlow::Continue(()),
+            }
+        } else {
+            key.code
+        };
+
+        match code {
+            KeyCode::Up => self.scroll_by(-1),
+            KeyCode::Down => self.scroll_by(1),
+            KeyCode::PageUp => self.scroll_by(-(self.content_rows() as isize)),
+            KeyCode::PageDown => self.scroll_by(self.content_rows() as isize),
+            KeyCode::Home => self.scroll = 0,
+            KeyCode::End => self.scroll = self.max_scroll(),
+            _ => match self.mode {
+                Mode::Normal => match code {
+                    KeyCode::Char(';') => self.mode = Mode::Command,
+                    KeyCode::Char('q') => return ControlFlow::Break(()),
+                    KeyCode::Char('j') => self.scroll_by(1),
+                    KeyCode::Char('k') => self.scroll_by(-1),
+                    _ => {}
+                },
+                Mode::Command => match code {
+                    KeyCode::Char(c) => self.cmd_buf.push(c),
+                    KeyCode::Backspace => {
+                        self.cmd_buf.pop();
+                    }
+                    KeyCode::Enter => {
+                        let cmd = self.cmd_buf.trim().to_string();
+                        self.mode = Mode::Normal;
+                        self.cmd_buf.clear();
+                        if cmd == "q" || cmd == "quit" {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    KeyCode::Esc => {
+                        self.mode = Mode::Normal;
+                        self.cmd_buf.clear();
+                    }
+                    _ => {}
+                },
+            },
+        }
+        ControlFlow::Continue(())
     }
 
     fn content_rows(&self) -> usize {
