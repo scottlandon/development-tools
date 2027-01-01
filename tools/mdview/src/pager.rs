@@ -1,5 +1,6 @@
-//! The full-screen pager over already-rendered lines.
+//! The full-screen pager over rendered lines, laid out again when the terminal changes width.
 
+use crate::wrap::truncate;
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -34,8 +35,13 @@ enum Mode {
     Command,
 }
 
+/// Renders the document as lines for a terminal of the given width.
+type Layout = Box<dyn Fn(usize) -> io::Result<Vec<String>>>;
+
 pub(crate) struct Pager {
+    layout: Layout,
     lines: Vec<String>,
+    term_width: u16,
     scroll: usize,
     term_height: u16,
     mode: Mode,
@@ -43,14 +49,20 @@ pub(crate) struct Pager {
 }
 
 impl Pager {
-    pub(crate) fn new(lines: Vec<String>, term_height: u16) -> Self {
-        Pager {
-            lines,
+    pub(crate) fn new(
+        term_width: u16,
+        term_height: u16,
+        layout: impl Fn(usize) -> io::Result<Vec<String>> + 'static,
+    ) -> io::Result<Self> {
+        Ok(Pager {
+            lines: layout(usize::from(term_width))?,
+            layout: Box::new(layout),
+            term_width,
             scroll: 0,
             term_height,
             mode: Mode::Normal,
             cmd_buf: String::new(),
-        }
+        })
     }
 
     pub(crate) fn run(mut self) -> io::Result<()> {
@@ -64,8 +76,8 @@ impl Pager {
     fn event_loop(&mut self, out: &mut impl Write) -> io::Result<()> {
         loop {
             // Refresh size each iteration to handle terminal resizes
-            if let Ok((_, height)) = terminal::size() {
-                self.term_height = height;
+            if let Ok((width, height)) = terminal::size() {
+                self.resize(width, height)?;
             }
 
             self.draw(out)?;
@@ -78,6 +90,27 @@ impl Pager {
                 return Ok(());
             }
         }
+    }
+
+    /// Takes on a new terminal size. A new width means new lines, so the view stays the same
+    /// fraction of the way through the document, or at its end if that's where it was.
+    fn resize(&mut self, width: u16, height: u16) -> io::Result<()> {
+        let at_end = self.scroll > 0 && self.scroll >= self.max_scroll();
+        self.term_height = height;
+        // Some pseudo-terminals report no width at all; keep the old layout then.
+        if width == self.term_width || width == 0 {
+            return Ok(());
+        }
+        let old_len = self.lines.len().max(1);
+        self.lines = (self.layout)(usize::from(width))?;
+        self.term_width = width;
+        let scroll = if at_end {
+            usize::MAX
+        } else {
+            (self.scroll * self.lines.len() + old_len / 2) / old_len
+        };
+        self.scroll = scroll.min(self.max_scroll());
+        Ok(())
     }
 
     /// Applies one key press; `Break` means quit.
@@ -156,27 +189,30 @@ impl Pager {
     }
 
     fn draw(&self, out: &mut impl Write) -> io::Result<()> {
+        // Nothing may pass the right edge: the terminal would wrap it over the next row, or, on
+        // the last row, scroll the screen. Only code and the status bar can be that long.
+        let width = usize::from(self.term_width);
         for row in 0..self.bar_row() {
             execute!(out, MoveTo(0, row), Clear(ClearType::CurrentLine))?;
             if let Some(line) = self.lines.get(self.scroll + usize::from(row)) {
-                write!(out, "\x1b[0m{line}")?;
+                write!(out, "\x1b[0m{}", truncate(line, width))?;
             }
         }
 
         execute!(out, MoveTo(0, self.bar_row()), Clear(ClearType::CurrentLine))?;
         execute!(out, SetAttribute(Attribute::Reverse))?;
-        match self.mode {
-            Mode::Command => write!(out, ":{}", self.cmd_buf)?,
+        let bar = match self.mode {
+            Mode::Command => format!(":{}", self.cmd_buf),
             Mode::Normal => {
                 let end = (self.scroll + self.content_rows()).min(self.lines.len());
                 let pct = (end * 100).checked_div(self.lines.len()).unwrap_or(100);
-                write!(
-                    out,
+                format!(
                     " mdview  {end}/{total}  {pct}%  ; to enter command",
                     total = self.lines.len()
-                )?;
+                )
             }
-        }
+        };
+        write!(out, "{}", truncate(&bar, width))?;
         execute!(out, SetAttribute(Attribute::Reset))?;
         out.flush()
     }
@@ -188,7 +224,15 @@ mod tests {
 
     /// Ten lines in a five-row terminal: four rows of content and the status bar.
     fn pager() -> Pager {
-        Pager::new((0..10).map(|n| format!("line{n}")).collect(), 5)
+        Pager::new(80, 5, |_| Ok((0..10).map(|n| format!("line{n}")).collect())).unwrap()
+    }
+
+    /// A pager over 600 columns of text, so that the number of lines depends on the width.
+    fn reflowing(width: u16) -> Pager {
+        Pager::new(width, 5, |width| {
+            Ok((0..600 / width).map(|n| format!("{n:->width$}")).collect())
+        })
+        .unwrap()
     }
 
     fn press(pager: &mut Pager, code: KeyCode) -> ControlFlow<()> {
@@ -295,6 +339,50 @@ mod tests {
 
     #[test]
     fn an_empty_document_is_at_one_hundred_percent() {
-        assert!(screen(&Pager::new(Vec::new(), 5)).contains("0/0  100%"));
+        let empty = Pager::new(80, 5, |_| Ok(Vec::new())).unwrap();
+        assert!(screen(&empty).contains("0/0  100%"));
+    }
+
+    #[test]
+    fn a_new_width_lays_the_document_out_again_at_the_same_place() {
+        let mut p = reflowing(20);
+        for _ in 0..15 {
+            let _ = press(&mut p, KeyCode::Down);
+        }
+        p.resize(10, 5).unwrap();
+        assert_eq!((p.lines.len(), p.scroll), (60, 30));
+        p.resize(30, 5).unwrap();
+        assert_eq!((p.lines.len(), p.scroll), (20, 10));
+        let _ = press(&mut p, KeyCode::Home);
+        p.resize(20, 5).unwrap();
+        assert_eq!((p.lines.len(), p.scroll), (30, 0));
+    }
+
+    #[test]
+    fn a_resize_at_the_end_stays_at_the_end() {
+        let mut p = reflowing(20);
+        let _ = press(&mut p, KeyCode::End);
+        p.resize(10, 5).unwrap();
+        assert_eq!(p.scroll, 56);
+        p.resize(30, 9).unwrap();
+        assert_eq!(p.scroll, 12);
+    }
+
+    #[test]
+    fn a_change_of_height_alone_or_an_unknown_width_keeps_the_layout() {
+        let mut p = reflowing(20);
+        p.resize(0, 9).unwrap();
+        p.resize(20, 9).unwrap();
+        assert_eq!((p.term_width, p.term_height, p.lines.len()), (20, 9, 30));
+    }
+
+    #[test]
+    fn lines_wider_than_the_terminal_are_cut_with_a_marker() {
+        let p = Pager::new(8, 3, |_| Ok(vec!["0123456789".to_string()])).unwrap();
+        let shown = screen(&p);
+        assert!(shown.contains("0123456\x1b[0m\x1b[7m›"), "{shown:?}");
+        assert!(!shown.contains("01234567"), "{shown:?}");
+        // The status bar too.
+        assert!(shown.contains(" mdview\x1b[0m\x1b[7m›"), "{shown:?}");
     }
 }

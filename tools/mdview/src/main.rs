@@ -2,6 +2,7 @@
 
 mod pager;
 mod render;
+mod wrap;
 
 use crossterm::terminal;
 use pager::Pager;
@@ -47,23 +48,26 @@ fn run() -> io::Result<()> {
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
 
-    let (term_width, term_height) = terminal::size().unwrap_or((80, 24));
-    let term_width = usize::from(term_width);
+    // Some pseudo-terminals report a size of zero, which is as good as not knowing it.
+    let (term_width, term_height) = terminal::size()
+        .ok()
+        .filter(|&(width, _)| width > 0)
+        .unwrap_or((80, 24));
 
     // When piped, stream directly without the pager
     if !io::stdout().is_terminal() {
         let stdout = io::stdout();
         let mut out = stdout.lock();
-        render::render(&input, term_width, &mut out)?;
+        render::render(&input, usize::from(term_width), &mut out)?;
         writeln!(out)?;
         return Ok(());
     }
 
-    let mut buf: Vec<u8> = Vec::new();
-    render::render(&input, term_width, &mut buf)?;
+    let layout = move |width| {
+        let mut buf: Vec<u8> = Vec::new();
+        render::render(&input, width, &mut buf)?;
+        Ok(String::from_utf8_lossy(&buf).split('\n').map(str::to_owned).collect())
+    };
 
-    let content = String::from_utf8_lossy(&buf);
-    let lines: Vec<String> = content.split('\n').map(str::to_owned).collect();
-
-    Pager::new(lines, term_height).run()
+    Pager::new(term_width, term_height, layout)?.run()
 }

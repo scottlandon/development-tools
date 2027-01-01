@@ -1,21 +1,30 @@
 //! Markdown to styled terminal text.
 
+use crate::wrap::Wrapper;
 use crossterm::execute;
 use crossterm::style::{Attribute, Color, ResetColor, SetAttribute, SetForegroundColor};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::io::{self, Write};
+use std::sync::LazyLock;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
+use unicode_width::UnicodeWidthStr;
 
-type HighlightCtx = (SyntaxSet, ThemeSet);
+/// Loaded on the first code block only, as it costs far more than the rest of a render, and then
+/// kept, because the pager renders again whenever the terminal changes width.
+static HIGHLIGHT: LazyLock<(SyntaxSet, ThemeSet)> =
+    LazyLock::new(|| (SyntaxSet::load_defaults_newlines(), ThemeSet::load_defaults()));
 
-/// Renders `markdown` to `out` as ANSI-styled text, sizing rules and borders to `width` columns.
+/// Renders `markdown` to `out` as ANSI-styled text laid out for `width` columns: prose is wrapped,
+/// rules and borders are sized to fit, and code is left as it is.
 pub(crate) fn render(markdown: &str, width: usize, out: &mut impl Write) -> io::Result<()> {
     let opts =
         Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    Renderer::new(width).render(Parser::new_ext(markdown, opts), out)
+    let mut out = Wrapper::new(out, width)?;
+    Renderer::new().render(Parser::new_ext(markdown, opts), &mut out)?;
+    out.finish()
 }
 
 struct Renderer {
@@ -23,43 +32,29 @@ struct Renderer {
     in_code_block: bool,
     code_block_lang: Option<String>,
     code_block_buf: String,
-    blockquote_depth: usize,
     heading_level: Option<HeadingLevel>,
     heading_buf: String,
     link_url: Option<String>,
-    term_width: usize,
     bold: bool,
     italic: bool,
-    highlight_ctx: Option<Box<HighlightCtx>>,
 }
 
 impl Renderer {
-    fn new(term_width: usize) -> Self {
+    fn new() -> Self {
         Renderer {
             list_stack: Vec::new(),
             in_code_block: false,
             code_block_lang: None,
             code_block_buf: String::new(),
-            blockquote_depth: 0,
             heading_level: None,
             heading_buf: String::new(),
             link_url: None,
-            term_width,
             bold: false,
             italic: false,
-            highlight_ctx: None,
         }
     }
 
-    fn list_indent(&self) -> String {
-        "  ".repeat(self.list_stack.len().saturating_sub(1))
-    }
-
-    fn blockquote_prefix(&self) -> String {
-        "│ ".repeat(self.blockquote_depth)
-    }
-
-    fn render<'a, I, W>(&mut self, parser: I, out: &mut W) -> io::Result<()>
+    fn render<'a, I, W>(&mut self, parser: I, out: &mut Wrapper<W>) -> io::Result<()>
     where
         I: Iterator<Item = Event<'a>>,
         W: Write,
@@ -70,28 +65,22 @@ impl Renderer {
         Ok(())
     }
 
-    fn handle_event<W: Write>(&mut self, event: Event, out: &mut W) -> io::Result<()> {
+    fn handle_event<W: Write>(&mut self, event: Event, out: &mut Wrapper<W>) -> io::Result<()> {
         match event {
             Event::Start(tag) => self.start_tag(tag, out)?,
             Event::End(tag) => self.end_tag(tag, out)?,
             Event::Text(text) => self.emit_text(text.as_ref(), out)?,
             Event::Code(code) => self.inline_code(code.as_ref(), out)?,
-            Event::SoftBreak => {
-                if self.heading_level.is_none() {
-                    write!(out, " ")?;
-                }
-            }
-            Event::HardBreak => {
-                writeln!(out)?;
-                if self.blockquote_depth > 0 {
-                    execute!(out, SetForegroundColor(Color::DarkGrey))?;
-                    write!(out, "{}", self.blockquote_prefix())?;
-                    execute!(out, ResetColor)?;
-                }
-            }
-            Event::Rule => self.horizontal_rule(out)?,
+            Event::SoftBreak => self.emit_text(" ", out)?,
+            // A heading is written in one go at its end, so a break inside it can only be a space.
+            Event::HardBreak if self.heading_level.is_some() => self.heading_buf.push(' '),
+            Event::HardBreak => writeln!(out)?,
+            Event::Rule => Self::horizontal_rule(out)?,
             Event::TaskListMarker(checked) => {
                 write!(out, "{} ", if checked { "☑" } else { "☐" })?;
+                // Wrapped text lines up after the box, not under it.
+                let column = out.hang();
+                out.set_indent(column);
             }
             Event::Html(html) => write!(out, "{html}")?,
             _ => {}
@@ -99,18 +88,11 @@ impl Renderer {
         Ok(())
     }
 
-    fn start_tag<W: Write>(&mut self, tag: Tag, out: &mut W) -> io::Result<()> {
+    fn start_tag<W: Write>(&mut self, tag: Tag, out: &mut Wrapper<W>) -> io::Result<()> {
         match tag {
             Tag::Heading { level, .. } => {
                 self.heading_level = Some(level);
                 self.heading_buf.clear();
-            }
-            Tag::Paragraph => {
-                if self.blockquote_depth > 0 {
-                    execute!(out, SetForegroundColor(Color::DarkGrey))?;
-                    write!(out, "{}", self.blockquote_prefix())?;
-                    execute!(out, ResetColor)?;
-                }
             }
             Tag::Strong => {
                 self.bold = true;
@@ -130,11 +112,12 @@ impl Renderer {
                     _ => None,
                 };
                 self.code_block_buf.clear();
-                let border_len = self.term_width.min(60);
                 writeln!(out)?;
+                out.set_preformatted(true);
+                let border_len = border_len(out);
                 execute!(out, SetForegroundColor(Color::DarkGrey))?;
                 if let Some(lang) = &self.code_block_lang {
-                    let bar = "─".repeat(border_len.saturating_sub(lang.len() + 3));
+                    let bar = "─".repeat(border_len.saturating_sub(lang.width() + 3));
                     writeln!(out, "┌─ {lang} {bar}")?;
                 } else {
                     writeln!(out, "┌{}", "─".repeat(border_len))?;
@@ -142,7 +125,7 @@ impl Renderer {
                 execute!(out, ResetColor)?;
             }
             Tag::BlockQuote(_kind) => {
-                self.blockquote_depth += 1;
+                out.push_quote();
                 writeln!(out)?;
             }
             Tag::List(start) => {
@@ -152,17 +135,19 @@ impl Renderer {
                 self.list_stack.push(start);
             }
             Tag::Item => {
-                let indent = self.list_indent();
                 let bullet = match self.list_stack.last_mut() {
                     Some(Some(n)) => {
-                        let s = format!("{indent}{n}. ");
+                        let s = format!("{n}. ");
                         *n += 1;
                         s
                     }
-                    Some(None) => format!("{indent}• "),
+                    Some(None) => "• ".to_string(),
                     None => String::new(),
                 };
                 write!(out, "\n{bullet}")?;
+                // Everything else in the item, nested lists included, lines up after the bullet.
+                let column = out.hang();
+                out.push_indent(column);
             }
             Tag::Link { dest_url, .. } => {
                 self.link_url = Some(dest_url.to_string());
@@ -179,18 +164,25 @@ impl Renderer {
             }
             Tag::Table(_) => writeln!(out)?,
             Tag::TableHead => execute!(out, SetAttribute(Attribute::Bold))?,
-            Tag::TableCell => write!(out, "│ ")?,
+            Tag::TableCell => {
+                let first = out.at_line_start();
+                write!(out, "│ ")?;
+                // A row that wraps is set in, so that it doesn't read as another row.
+                if first {
+                    out.hang();
+                }
+            }
             _ => {}
         }
         Ok(())
     }
 
-    fn end_tag<W: Write>(&mut self, tag: TagEnd, out: &mut W) -> io::Result<()> {
+    fn end_tag<W: Write>(&mut self, tag: TagEnd, out: &mut Wrapper<W>) -> io::Result<()> {
         match tag {
             TagEnd::Heading(level) => {
                 let text = std::mem::take(&mut self.heading_buf);
                 self.heading_level = None;
-                self.render_heading(out, level, &text)?;
+                Self::render_heading(out, level, &text)?;
             }
             TagEnd::Paragraph => {
                 writeln!(out, "\n")?;
@@ -216,17 +208,19 @@ impl Renderer {
                 self.in_code_block = false;
                 self.write_highlighted_code(out)?;
                 self.code_block_buf.clear();
-                let border_len = self.term_width.min(60);
+                let border_len = border_len(out);
                 execute!(out, SetForegroundColor(Color::DarkGrey))?;
                 writeln!(out, "└{}", "─".repeat(border_len))?;
+                out.set_preformatted(false);
                 execute!(out, ResetColor)?;
                 writeln!(out)?;
             }
             TagEnd::BlockQuote(_kind) => {
-                self.blockquote_depth -= 1;
+                out.pop();
                 execute!(out, ResetColor)?;
                 writeln!(out)?;
             }
+            TagEnd::Item => out.pop(),
             TagEnd::List(_ordered) => {
                 self.list_stack.pop();
                 if self.list_stack.is_empty() {
@@ -264,7 +258,7 @@ impl Renderer {
         Ok(())
     }
 
-    fn emit_text<W: Write>(&mut self, text: &str, out: &mut W) -> io::Result<()> {
+    fn emit_text<W: Write>(&mut self, text: &str, out: &mut Wrapper<W>) -> io::Result<()> {
         if self.heading_level == Some(HeadingLevel::H1) {
             // Uppercased here, not at the end, so that code and URLs in the heading keep their case.
             self.heading_buf.push_str(&text.to_uppercase());
@@ -278,14 +272,11 @@ impl Renderer {
         Ok(())
     }
 
-    fn write_highlighted_code<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
+    fn write_highlighted_code<W: Write>(&mut self, out: &mut Wrapper<W>) -> io::Result<()> {
         let lang = self.code_block_lang.take();
         let buf = std::mem::take(&mut self.code_block_buf);
 
-        // Loaded on the first code block only: it costs far more than the rest of the render.
-        let (syntax_set, theme_set) = &**self
-            .highlight_ctx
-            .get_or_insert_with(|| Box::new((SyntaxSet::load_defaults_newlines(), ThemeSet::load_defaults())));
+        let (syntax_set, theme_set) = &*HIGHLIGHT;
 
         let syntax = lang
             .as_deref()
@@ -304,7 +295,7 @@ impl Renderer {
         Ok(())
     }
 
-    fn inline_code<W: Write>(&mut self, code: &str, out: &mut W) -> io::Result<()> {
+    fn inline_code<W: Write>(&mut self, code: &str, out: &mut Wrapper<W>) -> io::Result<()> {
         if self.heading_level.is_some() {
             self.heading_buf.push('`');
             self.heading_buf.push_str(code);
@@ -323,14 +314,15 @@ impl Renderer {
         Ok(())
     }
 
-    fn horizontal_rule<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
+    fn horizontal_rule<W: Write>(out: &mut Wrapper<W>) -> io::Result<()> {
         execute!(out, SetForegroundColor(Color::DarkGrey))?;
-        writeln!(out, "\n{}\n", "─".repeat(self.term_width.min(80)))?;
+        let rule = "─".repeat(out.available().min(80));
+        writeln!(out, "\n{rule}\n")?;
         execute!(out, ResetColor)?;
         Ok(())
     }
 
-    fn render_heading<W: Write>(&mut self, out: &mut W, level: HeadingLevel, text: &str) -> io::Result<()> {
+    fn render_heading<W: Write>(out: &mut Wrapper<W>, level: HeadingLevel, text: &str) -> io::Result<()> {
         let (color, prefix, underline_char) = match level {
             HeadingLevel::H1 => (Color::Magenta, "# ", Some('═')),
             HeadingLevel::H2 => (Color::Cyan, "## ", Some('─')),
@@ -343,10 +335,12 @@ impl Renderer {
         writeln!(out)?;
         execute!(out, SetForegroundColor(color), SetAttribute(Attribute::Bold))?;
 
-        writeln!(out, "{prefix}{text}")?;
+        write!(out, "{prefix}")?;
+        out.hang();
+        writeln!(out, "{text}")?;
 
         if let Some(ch) = underline_char {
-            let width = (prefix.len() + text.len()).min(self.term_width);
+            let width = out.widest();
             writeln!(out, "{}", ch.to_string().repeat(width))?;
         }
 
@@ -356,29 +350,53 @@ impl Renderer {
     }
 }
 
+/// The length of a code block's border after its corner: 60 columns, or what fits.
+fn border_len<W: Write>(out: &Wrapper<W>) -> usize {
+    out.available().saturating_sub(1).min(60)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wrap::visible_width;
 
     const WIDTH: usize = 40;
+    /// For the wrapping tests.
+    const NARROW: usize = 20;
 
     /// The rendered bytes, styling included. Colour is forced on so `NO_COLOR` can't change the result.
-    fn ansi(markdown: &str) -> String {
+    fn ansi_at(markdown: &str, width: usize) -> String {
         crossterm::style::force_color_output(true);
         let mut out = Vec::new();
-        render(markdown, WIDTH, &mut out).unwrap();
+        render(markdown, width, &mut out).unwrap();
         String::from_utf8(out).unwrap()
     }
 
-    /// The rendered text with every `ESC [ … m` removed.
-    fn plain(markdown: &str) -> String {
-        let styled = ansi(markdown);
+    fn ansi(markdown: &str) -> String {
+        ansi_at(markdown, WIDTH)
+    }
+
+    /// `styled` with every `ESC [ … m` removed.
+    fn strip(styled: &str) -> String {
         let mut parts = styled.split("\x1b[");
         let mut text = parts.next().unwrap_or_default().to_string();
         for part in parts {
             text.push_str(part.split_once('m').map_or(part, |(_, rest)| rest));
         }
         text
+    }
+
+    fn plain(markdown: &str) -> String {
+        strip(&ansi(markdown))
+    }
+
+    /// The non-empty lines of a narrow rendering, styling removed.
+    fn narrow(markdown: &str) -> Vec<String> {
+        strip(&ansi_at(markdown, NARROW))
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
     }
 
     /// Non-empty lines of [`plain`].
@@ -445,7 +463,7 @@ mod tests {
     fn ordered_lists_count_from_their_first_number() {
         assert_eq!(
             lines("3. c\n4. d\n   1. inner\n5. e\n"),
-            ["3. c", "4. d", "  1. inner", "5. e"]
+            ["3. c", "4. d", "   1. inner", "5. e"]
         );
     }
 
@@ -480,7 +498,7 @@ mod tests {
     #[test]
     fn a_code_block_without_a_language_has_a_plain_border() {
         let out = lines("```\n# not a heading\n```");
-        assert_eq!(out[0], format!("┌{}", "─".repeat(WIDTH)));
+        assert_eq!(out[0], format!("┌{}", "─".repeat(WIDTH - 1)));
         assert_eq!(out[1], "  # not a heading");
     }
 
@@ -503,5 +521,228 @@ mod tests {
     #[test]
     fn a_rule_spans_the_width() {
         assert_eq!(lines("---"), ["─".repeat(WIDTH)]);
+    }
+
+    #[test]
+    fn paragraphs_wrap_between_words() {
+        assert_eq!(
+            narrow("The quick brown fox jumps over the lazy dog and keeps on running."),
+            [
+                "The quick brown fox",
+                "jumps over the lazy",
+                "dog and keeps on",
+                "running."
+            ]
+        );
+    }
+
+    #[test]
+    fn soft_breaks_are_spaces_and_hard_breaks_start_a_line() {
+        assert_eq!(narrow("one\ntwo  \nthree\\\nfour"), ["one two", "three", "four"]);
+        assert_eq!(narrow("Two lines\nof title\n===")[0], "# TWO LINES OF TITLE");
+    }
+
+    #[test]
+    fn a_style_that_crosses_a_break_is_on_both_lines() {
+        let out = ansi_at("plain words **then a long bold run** end", NARROW);
+        let lines: Vec<&str> = out.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(
+            lines,
+            ["plain words \x1b[1mthen a\x1b[0m", "\x1b[1mlong bold run\x1b[22m end"]
+        );
+
+        let code = ansi_at("some text `let x = 1; let y = 2;`", NARROW);
+        let lines: Vec<&str> = code.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(
+            lines,
+            [
+                "some text \x1b[38;5;14m`let x =\x1b[0m",
+                "\x1b[38;5;14m1; let y = 2;`\x1b[0m"
+            ]
+        );
+    }
+
+    #[test]
+    fn list_items_hang_under_their_text() {
+        assert_eq!(
+            narrow("- an item that is rather long\n  - a nested one that is long too\n- last"),
+            [
+                "• an item that is",
+                "  rather long",
+                "  • a nested one",
+                "    that is long too",
+                "• last"
+            ]
+        );
+        assert_eq!(
+            narrow("10. the tenth item in this list\n"),
+            ["10. the tenth item", "    in this list"]
+        );
+    }
+
+    #[test]
+    fn task_items_hang_under_the_text_after_the_box() {
+        assert_eq!(
+            narrow("- [x] a finished task with words"),
+            ["• ☑ a finished task", "    with words"]
+        );
+        assert_eq!(narrow("- [ ] a task  \nhard broken"), ["• ☐ a task", "    hard broken"]);
+    }
+
+    #[test]
+    fn later_blocks_of_a_list_item_stay_indented() {
+        let out = narrow("- first\n\n  a second paragraph of the item\n\n  ```\n  code\n  ```\n\nafter");
+        assert_eq!(
+            out,
+            [
+                "• first",
+                "  a second paragraph",
+                "  of the item",
+                "  ┌─────────────────",
+                "    code",
+                "  └─────────────────",
+                "after"
+            ]
+        );
+    }
+
+    #[test]
+    fn blockquotes_keep_their_bar_on_every_line() {
+        assert_eq!(
+            narrow("> a quotation long enough to need wrapping  \n> and a hard break"),
+            [
+                "│ a quotation long",
+                "│ enough to need",
+                "│ wrapping",
+                "│ and a hard break"
+            ]
+        );
+        assert_eq!(
+            narrow("> > twice quoted and also long"),
+            ["│ │ twice quoted and", "│ │ also long"]
+        );
+        assert_eq!(
+            narrow("> - a quoted list item which wraps\n>\n> ```\n> x\n> ```"),
+            [
+                "│ • a quoted list",
+                "│   item which wraps",
+                "│ ┌─────────────────",
+                "│   x",
+                "│ └─────────────────"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_word_longer_than_the_width_is_broken() {
+        assert_eq!(
+            narrow("see abcdefghijklmnopqrstuvwxyz0123456789ABCD now"),
+            ["see", "abcdefghijklmnopqrst", "uvwxyz0123456789ABCD", "now"]
+        );
+        // Next to a bullet, the word starts beside it rather than leaving the bullet alone.
+        assert_eq!(
+            narrow("- abcdefghijklmnopqrstuvwxyz"),
+            ["• abcdefghijklmnopqr", "  stuvwxyz"]
+        );
+    }
+
+    #[test]
+    fn a_link_may_break_before_its_address() {
+        assert_eq!(
+            narrow("read [the manual](https://example.com/a/very/long/path)"),
+            ["read the manual", "(https://example.com", "/a/very/long/path)"]
+        );
+    }
+
+    #[test]
+    fn wide_characters_take_two_columns() {
+        assert_eq!(narrow("漢字漢字漢字漢字漢字漢字"), ["漢字漢字漢字漢字漢字", "漢字"]);
+        assert_eq!(
+            narrow("🎉🎉🎉 party 🎉🎉🎉 party time"),
+            ["🎉🎉🎉 party 🎉🎉🎉", "party time"]
+        );
+    }
+
+    #[test]
+    fn headings_wrap_and_their_rules_match_them() {
+        assert_eq!(
+            narrow("## A heading too long to fit"),
+            ["## A heading too", "   long to fit", "────────────────"]
+        );
+        assert_eq!(narrow("## 漢字"), ["## 漢字", "───────"]);
+    }
+
+    #[test]
+    fn a_long_table_row_wraps_set_in() {
+        assert_eq!(
+            narrow("| name | description |\n|---|---|\n| mdview | renders markdown in a terminal |\n"),
+            [
+                "│ name│ description│",
+                "│ mdview│ renders",
+                "  markdown in a",
+                "  terminal│"
+            ]
+        );
+    }
+
+    #[test]
+    fn code_blocks_are_not_wrapped() {
+        let code = "let a_very_long_name = another_very_long_name + 1;";
+        let out = narrow(&format!("```rust\n{code}\n```"));
+        assert_eq!(out[1], format!("  {code}"));
+        assert_eq!(out.len(), 3);
+        assert_eq!(narrow(&format!("    {code}"))[1], format!("  {code}"));
+    }
+
+    /// Something of everything that gets laid out, with code short enough not to need to be.
+    const EVERYTHING: &str = "\
+# A first heading that goes on and on
+## 第二の見出しはとても長いです
+
+Some **bold words, _some of them slanted_, and ~~struck~~** then `inline code here` and a
+[link](https://example.com/with/a/long/path/indeed) supercalifragilisticexpialidocious.
+
+- one item with quite a lot of text in it
+  1. nested and ordered, also with a lot of text
+     - [x] and a task, three levels down, with text
+
+> quoted text that is long enough to wrap
+> > and quoted again, with `code` in it
+> - and a list in the quote that wraps
+
+| one | two |
+|-----|-----|
+| a cell with text | another cell with text |
+
+---
+
+```sh
+ls
+```
+
+![alt](a/rather/long/path/to/picture.png)
+
+<div class=\"note\">some raw html that is long</div>
+";
+
+    #[test]
+    fn no_line_is_wider_than_the_width() {
+        for width in [12, NARROW, 33, 80] {
+            for line in ansi_at(EVERYTHING, width).lines() {
+                assert!(visible_width(line) <= width, "{width}: {line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_line_can_be_drawn_on_its_own() {
+        for line in ansi_at(EVERYTHING, NARROW).lines() {
+            // Laying a line out again closes any style it leaves open, which would change it.
+            let mut again = Vec::new();
+            let mut wrapper = Wrapper::new(&mut again, 1000).unwrap();
+            wrapper.write_all(line.as_bytes()).unwrap();
+            wrapper.finish().unwrap();
+            assert_eq!(String::from_utf8(again).unwrap(), line);
+        }
     }
 }

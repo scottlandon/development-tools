@@ -47,7 +47,8 @@ cat README.md | mdview
 mdview < README.md > out.txt   # not a terminal: print the rendered text, no pager
 ```
 
-The printed text keeps its ANSI colour codes, so `mdview < README.md | less -R` works too.
+The printed text keeps its ANSI colour codes, so `mdview < README.md | less -R` works too. It is wrapped to the
+terminal's width, or to 80 columns if there is no terminal at all.
 
 `-h` / `--help` and `-V` / `--version` are the only options.
 
@@ -63,6 +64,8 @@ The printed text keeps its ANSI colour codes, so `mdview < README.md | less -R` 
 
 ## Features
 
+- Word wrapping to the terminal's width, which the pager follows when you resize the window. Continuation lines
+  stay indented under their list item and keep a quotation's `│`; CJK characters and emoji count as two columns
 - Headings with colour, bold and underline rules
 - **Bold**, *italic*, ~~strikethrough~~ and `inline code`
 - Syntax-highlighted fenced code blocks, for any language in
@@ -75,9 +78,8 @@ The printed text keeps its ANSI colour codes, so `mdview < README.md | less -R` 
 
 ## Limitations
 
-- Long lines are not wrapped. When printing, your terminal wraps them; in the pager, text past the right edge is
-  cut off.
-- Table columns are not aligned.
+- Code blocks are not wrapped. When printing, long lines are left whole for your terminal to wrap; in the pager
+  they are cut off at the right edge, marked with `›`, and there is no sideways scrolling.
+- Table columns are not aligned. A row that doesn't fit continues, indented, on the next line.
 - Control characters and escape sequences in the input reach your terminal unchanged, as with `cat`. Don't rely on
   mdview to make an untrusted file safe to display.
-- Content is laid out once, for the width the terminal had at start-up.
