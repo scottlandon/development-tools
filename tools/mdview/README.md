@@ -44,13 +44,37 @@ Markdown is read from standard input; there is no file argument.
 ```sh
 mdview < README.md
 cat README.md | mdview
-mdview < README.md > out.txt   # not a terminal: print the rendered text, no pager
+mdview --theme=light < README.md
+mdview < README.md > out.txt                    # not a terminal: print plain text, no pager
+mdview --color=always < README.md | less -R     # keep the colours through a pipe
 ```
 
-The printed text keeps its ANSI colour codes, so `mdview < README.md | less -R` works too. It is wrapped to the
-terminal's width, or to 80 columns if there is no terminal at all.
+Printed text is wrapped to the terminal's width, or to 80 columns if there is no terminal at all.
 
-`-h` / `--help` and `-V` / `--version` are the only options.
+### Options
+
+| Option | Meaning |
+|--------|---------|
+| `--color=auto\|always\|never` | `auto` (default) colours only when standard output is a terminal and `NO_COLOR` is unset or empty. Without colour there are no escape sequences at all, and the layout is the same. `always` wins over `NO_COLOR`. |
+| `--links=auto\|always\|never` | Clickable links ([OSC 8](https://gist.github.com/egmontkob/eb114294efbcd5adb1944c9f3cb5feda)). Needs colour. |
+| `--theme=dark\|light` | Match your terminal's background. Default `dark`. The `MDVIEW_THEME` environment variable sets it too; the flag wins. |
+| `-h`, `--help` / `-V`, `--version` | Print help or the version. |
+
+A value can also be given as the next argument (`--color never`). An unknown option or value is an error (exit
+status 2).
+
+### Links
+
+With clickable links on, a link's words are underlined and clickable and its address is left out. The address is
+still shown, as `words (url)`:
+
+- when links are off: output that isn't a terminal, no colour, or `--links=never`
+- in terminals that would silently drop the link, which `auto` recognises: macOS Terminal.app, the Linux console,
+  `TERM=dumb`, and inside tmux or screen. If your multiplexer passes OSC 8 through, use `--links=always`
+- for anything that isn't an `http`, `https` or `mailto` address, such as a relative path or `#anchor`
+- when the words look like an address that differs from where the link really goes
+
+An unrecognised terminal without OSC 8 support would show only the words; `--links=never` brings the addresses back.
 
 ### Pager keys
 
@@ -73,13 +97,23 @@ terminal's width, or to 80 columns if there is no terminal at all.
   C/C++ and more); other languages are shown as plain text
 - Ordered and unordered lists, nested, and task lists (☑ / ☐)
 - Blockquotes with a `│` prefix
-- Links shown as `text (url)`
-- Tables and horizontal rules
+- Tables in box-drawing borders, with aligned columns (`:---`, `:---:`, `---:`) and a bold header. A table that
+  doesn't fit has its widest columns narrowed and cells cut short with `…`, one line per row
+- Clickable links, and images as `[image: alternative text] (url)`
+- Footnotes, shown as `[^1]` with their definitions where you wrote them
+- Horizontal rules
+- YAML (`---`) or TOML (`+++`) front matter at the start of a document is hidden
+- Dark and light themes
+- Safe to point at a file you don't trust: control characters and escape sequences in the document, including ones
+  written as entities such as `&#27;`, are shown as text (`^[`, `^G`, `<9B>`) instead of reaching your terminal
 
 ## Limitations
 
 - Code blocks are not wrapped. When printing, long lines are left whole for your terminal to wrap; in the pager
   they are cut off at the right edge, marked with `›`, and there is no sideways scrolling.
-- Table columns are not aligned. A row that doesn't fit continues, indented, on the next line.
-- Control characters and escape sequences in the input reach your terminal unchanged, as with `cat`. Don't rely on
-  mdview to make an untrusted file safe to display.
+- Table cells are cut, not wrapped: widen the terminal to read the rest. An address after a link in a cell can
+  be cut off with it.
+- Inline HTML is dropped (including `<br>`); blocks of HTML are shown as they are written.
+- Images are not displayed, only labelled.
+- Bidirectional and other invisible Unicode formatting characters are not flagged, so don't rely on mdview to show
+  you exactly what a hostile file contains.
