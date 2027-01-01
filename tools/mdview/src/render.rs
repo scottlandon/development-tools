@@ -8,6 +8,7 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, LinkType, Parser, Tag, 
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::{self, Write};
+use std::ops::Range;
 use std::sync::LazyLock;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::ThemeSet;
@@ -39,6 +40,23 @@ pub(crate) struct Rendered {
     pub(crate) lines: Vec<String>,
     /// In the order they appear.
     pub(crate) headings: Vec<Heading>,
+    /// The insides of the code blocks, whose lines are not broken to fit.
+    pub(crate) code: Vec<CodeRegion>,
+}
+
+/// The lines of one code block.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CodeRegion {
+    pub(crate) lines: Range<usize>,
+    /// The columns in front of the code itself: quotation bars, list indents and the margin.
+    pub(crate) fixed: usize,
+}
+
+/// Where things ended up.
+#[derive(Default)]
+pub(crate) struct Outline {
+    pub(crate) headings: Vec<Heading>,
+    pub(crate) code: Vec<CodeRegion>,
 }
 
 /// A heading, and where it ended up.
@@ -55,16 +73,17 @@ pub(crate) struct Heading {
 /// [`render`] into memory.
 pub(crate) fn render_lines(markdown: &str, options: &Options) -> io::Result<Rendered> {
     let mut out = Vec::new();
-    let headings = render(markdown, options, &mut out)?;
+    let Outline { headings, code } = render(markdown, options, &mut out)?;
     Ok(Rendered {
         lines: String::from_utf8_lossy(&out).lines().map(str::to_owned).collect(),
         headings,
+        code,
     })
 }
 
 /// Renders `markdown` to `out` as text laid out for `options.width` columns: prose is wrapped,
-/// rules and borders are sized to fit, and code is left as it is. Says where the headings are.
-pub(crate) fn render(markdown: &str, options: &Options, out: &mut impl Write) -> io::Result<Vec<Heading>> {
+/// rules and borders are sized to fit, and code is left as it is. Says where things ended up.
+pub(crate) fn render(markdown: &str, options: &Options, out: &mut impl Write) -> io::Result<Outline> {
     use pulldown_cmark::Options as Syntax;
     let syntax =
         Syntax::ENABLE_TABLES | Syntax::ENABLE_FOOTNOTES | Syntax::ENABLE_STRIKETHROUGH | Syntax::ENABLE_TASKLISTS;
@@ -77,7 +96,7 @@ pub(crate) fn render(markdown: &str, options: &Options, out: &mut impl Write) ->
     // Nothing from the document reaches the renderer without being sanitised.
     renderer.render(Parser::new_ext(markdown, syntax).map(sanitize::event), &mut out)?;
     out.finish()?;
-    Ok(renderer.headings)
+    Ok(renderer.outline)
 }
 
 /// The document without the YAML (`---`) or TOML (`+++`) metadata it may open with.
@@ -116,6 +135,8 @@ struct List {
 struct CodeBlock {
     lang: Option<String>,
     text: String,
+    /// The line its code starts on.
+    start: usize,
 }
 
 struct Link {
@@ -151,7 +172,7 @@ struct Renderer {
     after_footnote: bool,
     code_block: Option<CodeBlock>,
     heading: Option<HeadingLevel>,
-    headings: Vec<Heading>,
+    outline: Outline,
     /// Inline content being collected rather than written, as its block is laid out in one go.
     held: Option<String>,
     table: Option<Table>,
@@ -177,7 +198,7 @@ impl Renderer {
             after_footnote: false,
             code_block: None,
             heading: None,
-            headings: Vec::new(),
+            outline: Outline::default(),
             held: None,
             table: None,
             image: None,
@@ -679,6 +700,7 @@ impl Renderer {
         self.code_block = Some(CodeBlock {
             lang,
             text: String::new(),
+            start: out.line_number(),
         });
         Ok(())
     }
@@ -686,6 +708,11 @@ impl Renderer {
     fn end_code_block<W: Write>(&mut self, out: &mut Wrapper<W>) -> io::Result<()> {
         if let Some(code) = self.code_block.take() {
             self.write_code(out, &code)?;
+            self.outline.code.push(CodeRegion {
+                lines: code.start..out.line_number(),
+                // The margin is the two spaces `write_code` puts in front.
+                fixed: out.prefix_width() + 2,
+            });
         }
         let bottom = "─".repeat(border_len(out));
         writeln!(out, "{}└{bottom}{}", self.sgr(self.palette.muted), self.sgr("0"))?;
@@ -738,7 +765,7 @@ impl Renderer {
     }
 
     fn render_heading<W: Write>(&mut self, out: &mut Wrapper<W>, level: HeadingLevel, text: &str) -> io::Result<()> {
-        self.headings.push(Heading {
+        self.outline.headings.push(Heading {
             line: out.line_number(),
             level: level as usize,
             text: wrap::plain(text).trim().to_string(),
@@ -1329,6 +1356,30 @@ mod tests {
                     "{width}: {heading:?} {line:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_lines_of_code_blocks_are_listed_with_what_comes_before_the_code() {
+        let markdown = "```\na\n\nb\n```\n\ntext\n\n> - item\n>\n>   ```sh\n>   c\n>   ```\n\n```\n```\n";
+        let rendered = render_lines(markdown, &options(WIDTH)).unwrap();
+        let regions: Vec<(Vec<String>, usize)> = rendered
+            .code
+            .iter()
+            .map(|r| {
+                (
+                    rendered.lines[r.lines.clone()].iter().map(|l| strip(l)).collect(),
+                    r.fixed,
+                )
+            })
+            .collect();
+        let expected: [(&[&str], usize); 3] = [(&["  a", "  ", "  b"], 2), (&["│     c"], 6), (&[], 2)];
+        assert_eq!(regions.len(), expected.len(), "{regions:?}");
+        for ((lines, fixed), (want_lines, want_fixed)) in regions.into_iter().zip(expected) {
+            assert_eq!(
+                (lines, fixed),
+                (want_lines.iter().map(|&l| l.to_string()).collect(), want_fixed)
+            );
         }
     }
 

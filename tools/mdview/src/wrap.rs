@@ -330,6 +330,11 @@ impl<W: Write> Wrapper<W> {
         writeln!(self.out, "{}", prefix.text.trim_end())
     }
 
+    /// Columns taken in front of a line by the containers it is in.
+    pub(crate) fn prefix_width(&self) -> usize {
+        self.current_prefix().width
+    }
+
     /// Columns left for content inside the current containers.
     pub(crate) fn available(&self) -> usize {
         self.width.saturating_sub(self.current_prefix().width)
@@ -561,6 +566,51 @@ pub(crate) fn clip(text: &str, width: usize) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// `line` scrolled sideways: the `by` columns that follow its first `fixed` are left out, so that
+/// what is further right comes into view. A reversed `‹` marks the place, in the first of them.
+pub(crate) fn shift(line: &str, fixed: usize, by: usize) -> Cow<'_, str> {
+    if by == 0 || visible_width(line) <= fixed {
+        return Cow::Borrowed(line);
+    }
+    let end = fixed + by + 1;
+    let mut out = String::new();
+    let mut style = Style::default();
+    let mut col = 0;
+    let mut marked = false;
+    for token in tokens(line) {
+        match token {
+            Token::Escape(escape) => {
+                out.push_str(escape);
+                style.apply(escape);
+            }
+            Token::Space(s) | Token::Glyph(s, _) => {
+                let from = col;
+                let width = columns(token, col);
+                col += width;
+                if from >= fixed && !marked {
+                    marked = true;
+                    out.push_str("\x1b[0m\x1b[7m‹\x1b[0m");
+                    style.restore(&mut out);
+                }
+                // Tabs are spelled out, as their stops would not move with the text.
+                let spaces = if from < fixed || from >= end {
+                    if s == "\t" {
+                        width
+                    } else {
+                        out.push_str(s);
+                        0
+                    }
+                } else {
+                    // What is left of a wide character that straddles the edge.
+                    col.saturating_sub(end)
+                };
+                out.extend(std::iter::repeat_n(' ', spaces));
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// `line` with reverse video over the parts of its text in `ranges`, which are byte ranges of
 /// [`plain`]`(line)`, in order. A grapheme that is partly in one is marked whole.
 pub(crate) fn highlight(line: &str, ranges: &[Range<usize>]) -> String {
@@ -726,6 +776,24 @@ mod tests {
         // Cutting the line afterwards leaves a sound marker, not a reversed tail.
         let cut = truncate(&highlight("abcdef", &[1..6]), 4).into_owned();
         assert_eq!(cut, "a\x1b[7mbc\x1b[0m\x1b[7m›\x1b[0m");
+    }
+
+    #[test]
+    fn shifting_leaves_the_start_of_the_line_and_shows_what_is_further_on() {
+        const MARK: &str = "\x1b[0m\x1b[7m‹\x1b[0m";
+        assert!(matches!(shift("| abcdef", 2, 0), Cow::Borrowed(_)));
+        assert!(matches!(shift("| ", 2, 4), Cow::Borrowed(_)));
+        assert_eq!(shift("| abcdef", 2, 2), format!("| {MARK}def"));
+        assert_eq!(shift("| ab", 2, 8), format!("| {MARK}"));
+        // Styles carry over the gap, and past the mark.
+        assert_eq!(
+            shift("| \x1b[1mab\x1b[31mcdef\x1b[0m", 2, 2),
+            format!("| \x1b[1m{MARK}\x1b[1ma\x1b[31m").replace("a\x1b[31m", "\x1b[31mdef\x1b[0m")
+        );
+        // Half a wide character is a space, and tab stops stay where they were.
+        assert_eq!(shift("漢字漢", 0, 2), format!("{MARK} 漢"));
+        assert_eq!(shift("a\tb", 0, 2), format!("{MARK}     b"));
+        assert_eq!(visible_width(&shift("ab\tc", 0, 1)), visible_width("ab\tc") - 1);
     }
 
     #[test]

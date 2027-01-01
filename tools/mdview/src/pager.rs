@@ -1,6 +1,6 @@
 //! The full-screen pager over rendered lines, laid out again when the terminal changes width.
 
-use crate::render::Rendered;
+use crate::render::{CodeRegion, Rendered};
 use crate::search::Pattern;
 use crate::source::Document;
 use crate::wrap::{self, truncate, visible_width};
@@ -25,6 +25,7 @@ pub(crate) const KEYS: &str = "\
   Space f, b            a screen down, up (PgDn PgUp, Ctrl-F Ctrl-B)
   d u, Ctrl-D Ctrl-U    half a screen down, up
   g G, Home End         the top, the bottom
+  < >, Left Right       scroll long code lines sideways
   /text ?text           search forward, back (capitals match case)
   n N, Esc              the next, previous match; stop marking
   ] [                   the next, previous heading
@@ -36,6 +37,9 @@ pub(crate) const KEYS: &str = "\
 
 /// How many lines are left above a match that has been jumped to.
 const CONTEXT: usize = 3;
+
+/// How far one key press moves code sideways.
+const SIDE_STEP: usize = 8;
 
 /// How far one notch of the mouse wheel scrolls.
 const WHEEL_LINES: isize = 3;
@@ -183,6 +187,8 @@ pub(crate) struct Pager {
     term_width: u16,
     scroll: usize,
     term_height: u16,
+    /// How far code is scrolled sideways.
+    shift: usize,
     mode: Mode,
     input: String,
     search: Option<Search>,
@@ -214,6 +220,7 @@ impl Pager {
             term_width,
             scroll: 0,
             term_height,
+            shift: 0,
             mode: Mode::Normal,
             input: String::new(),
             search: None,
@@ -318,7 +325,52 @@ impl Pager {
             self.view = (self.layout)(&document.text, usize::from(self.term_width))?;
         }
         self.find_matches();
+        self.shift = self.shift.min(self.max_shift());
         Ok(())
+    }
+
+    /// The code block that line `index` is part of.
+    fn code_at(&self, index: usize) -> Option<&CodeRegion> {
+        self.view.code.iter().find(|region| region.lines.contains(&index))
+    }
+
+    /// How far sideways there is to go before the end of the longest code line is on screen.
+    fn max_shift(&self) -> usize {
+        let code = self.view.code.iter().flat_map(|region| region.lines.clone());
+        code.filter_map(|index| self.view.lines.get(index))
+            .map(|line| visible_width(line).saturating_sub(usize::from(self.term_width)))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn shift_left(&mut self) {
+        self.shift = self.shift.saturating_sub(SIDE_STEP);
+    }
+
+    fn shift_right(&mut self) {
+        self.shift = (self.shift + SIDE_STEP).min(self.max_shift());
+    }
+
+    /// Scrolls sideways, if need be, to show the first match on line `index`.
+    fn reveal(&mut self, index: usize) {
+        let width = usize::from(self.term_width);
+        let found = self.matches.get(&index).and_then(|ranges| ranges.first());
+        let (Some(region), Some(line), Some(found)) = (self.code_at(index), self.view.lines.get(index), found) else {
+            return;
+        };
+        let text = wrap::plain(line);
+        let column = |at| text.get(..at).map_or(0, visible_width);
+        let (start, end, fixed) = (column(found.start), column(found.end), region.fixed);
+        // The marks at either edge take a column each.
+        let left_of_screen = start >= fixed && start < fixed + self.shift + usize::from(self.shift > 0);
+        if left_of_screen || end >= self.shift + width {
+            self.shift = if end < width {
+                0
+            } else {
+                let lead = width.saturating_sub(fixed) / 4;
+                start.saturating_sub(fixed + lead).min(self.max_shift())
+            };
+        }
     }
 
     fn find_matches(&mut self) {
@@ -355,6 +407,7 @@ impl Pager {
         if let Some(search) = &mut self.search {
             search.current = None;
         }
+        self.shift = 0;
         let place = self.places.get(index).copied().unwrap_or_default();
         self.scroll = place.scroll_in(self.view.lines.len()).min(self.max_scroll());
     }
@@ -407,6 +460,8 @@ impl Pager {
         let motion = match kind {
             MouseEventKind::ScrollUp => Motion::By(-WHEEL_LINES),
             MouseEventKind::ScrollDown => Motion::By(WHEEL_LINES),
+            MouseEventKind::ScrollLeft => return self.shift_left(),
+            MouseEventKind::ScrollRight => return self.shift_right(),
             _ => return,
         };
         match self.mode {
@@ -434,6 +489,8 @@ impl Pager {
             KeyCode::Char('q') => return ControlFlow::Break(()),
             KeyCode::Char('h') | KeyCode::F(1) => self.mode = Mode::Help(0),
             KeyCode::Char('t') => self.open_contents(),
+            KeyCode::Char('<') | KeyCode::Left => self.shift_left(),
+            KeyCode::Char('>') | KeyCode::Right => self.shift_right(),
             KeyCode::Char(']') => self.next_heading(),
             KeyCode::Char('[') => self.previous_heading(),
             _ => {}
@@ -613,6 +670,7 @@ impl Pager {
         }
         let context = CONTEXT.min(rows.saturating_sub(1));
         self.scroll = line.saturating_sub(context).min(self.max_scroll());
+        self.reveal(line);
         self.notify(message);
     }
 
@@ -658,10 +716,13 @@ impl Pager {
             queue!(out, MoveTo(0, row), Clear(ClearType::CurrentLine))?;
             let index = top + usize::from(row);
             if let Some(line) = lines.get(index) {
-                let line = match self.matches.get(&index) {
+                let mut line = match self.matches.get(&index) {
                     Some(ranges) if document => Cow::Owned(wrap::highlight(line, ranges)),
                     _ => Cow::Borrowed(line.as_str()),
                 };
+                if let Some(region) = self.code_at(index).filter(|_| document) {
+                    line = Cow::Owned(wrap::shift(&line, region.fixed, self.shift).into_owned());
+                }
                 write!(out, "\x1b[0m{}", truncate(&line, width))?;
             }
         }
@@ -687,10 +748,15 @@ impl Pager {
         let total = self.view.lines.len();
         let end = (self.scroll + self.content_rows()).min(total);
         let pct = (end * 100).checked_div(total).unwrap_or(100);
+        let sideways = if self.shift > 0 {
+            format!("  code +{}", self.shift)
+        } else {
+            String::new()
+        };
         let section = self.section().and_then(|i| self.view.headings.get(i));
         let section = section.map_or_else(String::new, |h| format!("  § {}", h.text));
         format!(
-            " mdview  {}{end}/{total}  {pct}%  h for help{section}",
+            " mdview  {}{end}/{total}  {pct}%{sideways}  h for help{section}",
             self.file_label()
         )
     }
@@ -753,7 +819,11 @@ mod tests {
                 Heading { line, level, text }
             })
             .collect();
-        Rendered { lines, headings }
+        Rendered {
+            lines,
+            headings,
+            code: Vec::new(),
+        }
     }
 
     /// A pager whose layout is the text's own lines.
@@ -1230,6 +1300,69 @@ mod tests {
         search(&mut p, ":n");
         assert_eq!(p.matches.keys().copied().collect::<Vec<_>>(), [0]);
         assert!(screen(&p).contains("\x1b[7mneedle"));
+    }
+
+    /// A pager over the real renderer, without colour.
+    fn markdown(width: u16, height: u16, text: &str) -> Pager {
+        let options = render::Options {
+            color: false,
+            links: false,
+            theme: Theme::Dark,
+            width: usize::from(width),
+        };
+        let layout = move |text: &str, width| render::render_lines(text, &render::Options { width, ..options });
+        Pager::new(width, height, vec![piped(text)], layout).unwrap()
+    }
+
+    const LONG_CODE: &str = "prose\n\n```\nshort\n0123456789abcdefghijklmnopqrstuvwxyz needle\n```\n";
+
+    #[test]
+    fn code_scrolls_sideways_and_nothing_else_does() {
+        let mut p = markdown(20, 10, LONG_CODE);
+        assert!(
+            screen(&p).contains("  0123456789abcdefg\x1b[0m\x1b[7m›"),
+            "{:?}",
+            screen(&p)
+        );
+        let _ = press(&mut p, KeyCode::Right);
+        let shown = screen(&p);
+        assert!(shown.contains("  \x1b[0m\x1b[7m‹\x1b[0m9abcdefghijklmno"), "{shown:?}");
+        assert!(shown.contains("prose"), "{shown:?}");
+        assert!(p.status().contains("code +8"), "{}", p.status());
+        // No further than the end of the longest line, which is then in view.
+        for _ in 0..9 {
+            let _ = press(&mut p, KeyCode::Char('>'));
+        }
+        assert_eq!(p.shift, 25);
+        assert!(screen(&p).contains("xyz needle\x1b["), "{:?}", screen(&p));
+        let _ = press(&mut p, KeyCode::Char('<'));
+        assert_eq!(p.shift, 17);
+        p.handle_mouse(MouseEventKind::ScrollLeft);
+        p.handle_mouse(MouseEventKind::ScrollLeft);
+        let _ = press(&mut p, KeyCode::Left);
+        assert_eq!(p.shift, 0);
+        p.handle_mouse(MouseEventKind::ScrollRight);
+        assert_eq!(p.shift, 8);
+        // A wider screen needs less of it.
+        p.resize(42, 10).unwrap();
+        assert_eq!(p.shift, 3);
+    }
+
+    #[test]
+    fn nothing_scrolls_sideways_without_long_code() {
+        let mut p = markdown(20, 10, "some words that are long enough to wrap\n\n```\nshort\n```\n");
+        let _ = press(&mut p, KeyCode::Right);
+        assert_eq!(p.shift, 0);
+    }
+
+    #[test]
+    fn a_match_off_the_side_of_the_screen_is_brought_into_view() {
+        let mut p = markdown(20, 10, LONG_CODE);
+        search(&mut p, "/needle");
+        assert!(screen(&p).contains("\x1b[7mneedle\x1b[27m"), "{:?}", screen(&p));
+        search(&mut p, "/0123");
+        assert_eq!(p.shift, 0);
+        assert!(screen(&p).contains("\x1b[7m0123\x1b[27m"), "{:?}", screen(&p));
     }
 
     #[test]

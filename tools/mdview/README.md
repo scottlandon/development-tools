@@ -108,6 +108,7 @@ An unrecognised terminal without OSC 8 support would show only the words; `--lin
 | `b` / `PgUp` / `Ctrl-B` | Up one screen |
 | `d` / `u`, `Ctrl-D` / `Ctrl-U` | Down / up half a screen |
 | `g` / `G`, `Home` / `End` | Jump to the start or end |
+| `<` / `>`, `←` / `→` | Scroll long code lines sideways |
 | `/text` / `?text` | Search forward / backward; see [Searching](#searching) |
 | `n` / `N` | Repeat the search, the same way / the other way |
 | `Esc` | Stop highlighting matches |
@@ -159,7 +160,8 @@ scroll without the option.
 ## Limitations
 
 - Code blocks are not wrapped. When printing, long lines are left whole for your terminal to wrap; in the pager
-  they are cut off at the right edge, marked with `›`, and there is no sideways scrolling.
+  they are cut off at the right edge, marked with `›`, until you scroll sideways. All the code on screen moves
+  together, and the rest stays where it is.
 - Table cells are cut, not wrapped: widen the terminal to read the rest. An address after a link in a cell can
   be cut off with it.
 - HTML is not interpreted. `<br>` starts a new line (it is a space in headings and table cells); every other tag,
