@@ -3,7 +3,7 @@
 use crate::sanitize;
 use crate::table::Table;
 use crate::theme::{Palette, Theme};
-use crate::wrap::{LINK_END, Wrapper, clip};
+use crate::wrap::{self, LINK_END, Wrapper, clip};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, LinkType, Parser, Tag, TagEnd};
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -37,20 +37,34 @@ pub(crate) struct Options {
 pub(crate) struct Rendered {
     /// Each one sets up its own styling, so any of them can be drawn alone.
     pub(crate) lines: Vec<String>,
+    /// In the order they appear.
+    pub(crate) headings: Vec<Heading>,
+}
+
+/// A heading, and where it ended up.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Heading {
+    /// The index of the line it starts on.
+    pub(crate) line: usize,
+    /// 1 to 6.
+    pub(crate) level: usize,
+    /// As it reads on screen.
+    pub(crate) text: String,
 }
 
 /// [`render`] into memory.
 pub(crate) fn render_lines(markdown: &str, options: &Options) -> io::Result<Rendered> {
     let mut out = Vec::new();
-    render(markdown, options, &mut out)?;
+    let headings = render(markdown, options, &mut out)?;
     Ok(Rendered {
         lines: String::from_utf8_lossy(&out).lines().map(str::to_owned).collect(),
+        headings,
     })
 }
 
 /// Renders `markdown` to `out` as text laid out for `options.width` columns: prose is wrapped,
-/// rules and borders are sized to fit, and code is left as it is.
-pub(crate) fn render(markdown: &str, options: &Options, out: &mut impl Write) -> io::Result<()> {
+/// rules and borders are sized to fit, and code is left as it is. Says where the headings are.
+pub(crate) fn render(markdown: &str, options: &Options, out: &mut impl Write) -> io::Result<Vec<Heading>> {
     use pulldown_cmark::Options as Syntax;
     let syntax =
         Syntax::ENABLE_TABLES | Syntax::ENABLE_FOOTNOTES | Syntax::ENABLE_STRIKETHROUGH | Syntax::ENABLE_TASKLISTS;
@@ -62,7 +76,8 @@ pub(crate) fn render(markdown: &str, options: &Options, out: &mut impl Write) ->
     let mut out = Wrapper::new(out, options.width, quote_bar);
     // Nothing from the document reaches the renderer without being sanitised.
     renderer.render(Parser::new_ext(markdown, syntax).map(sanitize::event), &mut out)?;
-    out.finish()
+    out.finish()?;
+    Ok(renderer.headings)
 }
 
 /// The document without the YAML (`---`) or TOML (`+++`) metadata it may open with.
@@ -136,6 +151,7 @@ struct Renderer {
     after_footnote: bool,
     code_block: Option<CodeBlock>,
     heading: Option<HeadingLevel>,
+    headings: Vec<Heading>,
     /// Inline content being collected rather than written, as its block is laid out in one go.
     held: Option<String>,
     table: Option<Table>,
@@ -161,6 +177,7 @@ impl Renderer {
             after_footnote: false,
             code_block: None,
             heading: None,
+            headings: Vec::new(),
             held: None,
             table: None,
             image: None,
@@ -720,7 +737,12 @@ impl Renderer {
         Ok(())
     }
 
-    fn render_heading<W: Write>(&self, out: &mut Wrapper<W>, level: HeadingLevel, text: &str) -> io::Result<()> {
+    fn render_heading<W: Write>(&mut self, out: &mut Wrapper<W>, level: HeadingLevel, text: &str) -> io::Result<()> {
+        self.headings.push(Heading {
+            line: out.line_number(),
+            level: level as usize,
+            text: wrap::plain(text).trim().to_string(),
+        });
         let (prefix, underline_char) = match level {
             HeadingLevel::H1 => ("# ", Some('═')),
             HeadingLevel::H2 => ("## ", Some('─')),
@@ -1266,6 +1288,48 @@ mod tests {
         assert_eq!(lines("<brief>x</brief>")[0], "<brief>x</brief>");
         // Link words made of HTML are still words, so the address is not lost.
         assert_eq!(lines("[<i>x</i>](http://e.org)"), ["<i>x</i> (http://e.org)"]);
+    }
+
+    fn headings(markdown: &str, width: usize) -> (Vec<String>, Vec<Heading>) {
+        let rendered = render_lines(markdown, &options(width)).unwrap();
+        (rendered.lines, rendered.headings)
+    }
+
+    #[test]
+    fn headings_are_listed_with_the_line_each_starts_on() {
+        let markdown = "intro\n\n# One `two`\n\ntext that is long enough to wrap over lines\n\n## A heading too long to fit\n\n```\n# not one\n```\n\n- ### In [a](http://x) list\n\n> #### In a quote\n\n| t |\n|---|\n\nSetext<br>heading\n---\n";
+        let (lines, found) = headings(markdown, NARROW);
+        let found: Vec<(usize, &str, String)> = found
+            .iter()
+            .map(|h| (h.level, h.text.as_str(), strip(&lines[h.line])))
+            .collect();
+        let expected = [
+            (1, "ONE `two`", "# ONE `two`"),
+            (2, "A heading too long to fit", "## A heading too"),
+            (3, "In a (http://x) list", "  ### In a"),
+            (4, "In a quote", "│ #### In a quote"),
+            (2, "Setext heading", "## Setext heading"),
+        ];
+        assert_eq!(found.len(), expected.len(), "{found:?}");
+        for ((level, text, line), (want_level, want_text, want_line)) in found.into_iter().zip(expected) {
+            assert_eq!((level, text, line.trim_end()), (want_level, want_text, want_line));
+        }
+    }
+
+    #[test]
+    fn a_heading_s_line_is_right_whatever_comes_before_it() {
+        let markdown = format!("{EVERYTHING}\n\na<br><br>b<br>\n\n## Last\n\n[^n]\n\n[^n]: note\n\n# End");
+        for width in [12, NARROW, 33, 80] {
+            let (lines, found) = headings(&markdown, width);
+            assert_eq!(found.len(), 4, "{width}: {found:?}");
+            for heading in found {
+                let line = strip(&lines[heading.line]);
+                assert!(
+                    line.starts_with(&"#".repeat(heading.level)),
+                    "{width}: {heading:?} {line:?}"
+                );
+            }
+        }
     }
 
     #[test]

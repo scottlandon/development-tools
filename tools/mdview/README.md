@@ -108,10 +108,14 @@ An unrecognised terminal without OSC 8 support would show only the words; `--lin
 | `b` / `PgUp` / `Ctrl-B` | Up one screen |
 | `d` / `u`, `Ctrl-D` / `Ctrl-U` | Down / up half a screen |
 | `g` / `G`, `Home` / `End` | Jump to the start or end |
+| `]` / `[` | Next / previous heading |
+| `t` or `:toc` | Table of contents: `j` / `k` or arrows choose, `Enter` jumps, `Esc` or `q` closes |
 | `:n` / `:p` | Next / previous file |
 | `h`, `F1` | Help (`q` or `Esc` closes it) |
 | `q`, `Ctrl-C` | Quit |
-| `:` or `;` | Open the command line: `n`, `p`, `q` (or `quit`), then `Enter`; `Esc` cancels |
+| `:` or `;` | Open the command line: `n`, `p`, `toc`, `q` (or `quit`), then `Enter`; `Esc` cancels |
+
+The status bar ends with the heading of the section at the top of the screen.
 
 ### Mouse
 

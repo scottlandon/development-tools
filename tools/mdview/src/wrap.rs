@@ -238,6 +238,8 @@ pub(crate) struct Wrapper<W> {
     /// The spaces the next line starts with are to be dropped.
     trim: bool,
     widest: usize,
+    /// Line ends written out so far.
+    ended: usize,
 }
 
 impl<W: Write> Wrapper<W> {
@@ -255,6 +257,7 @@ impl<W: Write> Wrapper<W> {
             preformatted: false,
             trim: false,
             widest: 0,
+            ended: 0,
         }
     }
 
@@ -304,6 +307,11 @@ impl<W: Write> Wrapper<W> {
             .all(|t| matches!(t, Token::Escape(_)))
     }
 
+    /// How many lines have been finished: the index of the one that comes next.
+    pub(crate) fn line_number(&self) -> usize {
+        self.ended
+    }
+
     /// Ends the current line, if anything is on it.
     pub(crate) fn break_line(&mut self) -> io::Result<()> {
         if self.at_line_start() {
@@ -317,6 +325,7 @@ impl<W: Write> Wrapper<W> {
     pub(crate) fn blank_line(&mut self) -> io::Result<()> {
         self.break_line()?;
         let prefix = self.current_prefix();
+        self.ended += 1;
         writeln!(self.out, "{}", prefix.text.trim_end())
     }
 
@@ -467,6 +476,7 @@ impl<W: Write> Wrapper<W> {
         self.widest = self.widest.max(row.col - prefix.width);
         self.style.close(&mut row.text);
         writeln!(self.out, "{}", row.text)?;
+        self.ended += 1;
         *row = Row::new(prefix, indent, &self.style);
         Ok(())
     }
@@ -479,6 +489,7 @@ impl<W: Write> Write for Wrapper<W> {
                 self.line.extend_from_slice(text);
                 self.end_line()?;
                 self.out.write_all(b"\n")?;
+                self.ended += 1;
             } else {
                 self.line.extend_from_slice(piece);
             }
@@ -490,6 +501,17 @@ impl<W: Write> Write for Wrapper<W> {
     fn flush(&mut self) -> io::Result<()> {
         self.out.flush()
     }
+}
+
+/// What `text` shows: the text without its escape sequences.
+pub(crate) fn plain(text: &str) -> String {
+    tokens(text)
+        .iter()
+        .filter_map(|token| match token {
+            Token::Escape(_) => None,
+            Token::Space(s) | Token::Glyph(s, _) => Some(*s),
+        })
+        .collect()
 }
 
 /// The columns `text` occupies, with tabs advancing to the next stop.

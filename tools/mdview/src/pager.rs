@@ -23,6 +23,8 @@ pub(crate) const KEYS: &str = "\
   Space f, b            a screen down, up (PgDn PgUp, Ctrl-F Ctrl-B)
   d u, Ctrl-D Ctrl-U    half a screen down, up
   g G, Home End         the top, the bottom
+  ] [                   the next, previous heading
+  t, :toc               contents: j k to choose, Enter to jump
   :n :p                 the next, previous file (; works as :)
   h, F1                 this help
   q, :q, Ctrl-C         quit
@@ -62,6 +64,8 @@ enum Mode {
     Command,
     /// The help screen, scrolled down this far.
     Help(usize),
+    /// The table of contents, with this heading chosen.
+    Contents(usize),
 }
 
 /// A way of moving up or down, in the document or anything else that scrolls.
@@ -306,6 +310,7 @@ impl Pager {
         match self.mode {
             Mode::Command => return self.command_key(code, ctrl, motion),
             Mode::Help(top) => self.help_key(code, motion, top),
+            Mode::Contents(chosen) => self.contents_key(code, motion, chosen),
             Mode::Normal => {
                 if let Some(motion) = motion {
                     self.move_by(motion);
@@ -325,6 +330,7 @@ impl Pager {
         };
         match self.mode {
             Mode::Help(top) => self.mode = Mode::Help(motion.from(top, self.last_help_row())),
+            Mode::Contents(chosen) => self.mode = Mode::Contents(motion.from(chosen, self.last_heading())),
             Mode::Normal | Mode::Command => self.move_by(motion),
         }
     }
@@ -338,6 +344,9 @@ impl Pager {
             KeyCode::Char(';' | ':') => self.mode = Mode::Command,
             KeyCode::Char('q') => return ControlFlow::Break(()),
             KeyCode::Char('h') | KeyCode::F(1) => self.mode = Mode::Help(0),
+            KeyCode::Char('t') => self.open_contents(),
+            KeyCode::Char(']') => self.next_heading(),
+            KeyCode::Char('[') => self.previous_heading(),
             _ => {}
         }
         ControlFlow::Continue(())
@@ -353,6 +362,73 @@ impl Pager {
 
     fn last_help_row(&self) -> usize {
         help_lines().len().saturating_sub(self.content_rows())
+    }
+
+    /// Goes on to the next heading that can be brought nearer the top.
+    fn next_heading(&mut self) {
+        let last = self.max_scroll();
+        let lines = self.view.headings.iter().map(|h| h.line.min(last));
+        match lines.clone().find(|&line| line > self.scroll) {
+            Some(line) => self.scroll = line,
+            None => self.notify("no next heading".to_string()),
+        }
+    }
+
+    fn previous_heading(&mut self) {
+        let mut lines = self.view.headings.iter().rev().map(|h| h.line);
+        match lines.find(|&line| line < self.scroll) {
+            Some(line) => self.scroll = line.min(self.max_scroll()),
+            None => self.notify("no previous heading".to_string()),
+        }
+    }
+
+    /// The heading whose section the top line of the screen is in.
+    fn section(&self) -> Option<usize> {
+        self.view.headings.iter().rposition(|h| h.line <= self.scroll)
+    }
+
+    fn last_heading(&self) -> usize {
+        self.view.headings.len().saturating_sub(1)
+    }
+
+    fn open_contents(&mut self) {
+        if self.view.headings.is_empty() {
+            self.notify("no headings".to_string());
+        } else {
+            self.mode = Mode::Contents(self.section().unwrap_or(0));
+        }
+    }
+
+    fn contents_key(&mut self, code: KeyCode, motion: Option<Motion>, chosen: usize) {
+        if let Some(motion) = motion {
+            self.mode = Mode::Contents(motion.from(chosen, self.last_heading()));
+            return;
+        }
+        match code {
+            KeyCode::Enter => {
+                if let Some(line) = self.view.headings.get(chosen).map(|h| h.line) {
+                    self.scroll = line.min(self.max_scroll());
+                }
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Esc | KeyCode::Char('q' | 't') => self.mode = Mode::Normal,
+            _ => {}
+        }
+    }
+
+    /// The table of contents, and how far down it must be scrolled to show the chosen heading.
+    fn contents(&self, chosen: usize) -> (Vec<String>, usize) {
+        let mut lines = vec!["Contents".to_string(), String::new()];
+        lines.extend(self.view.headings.iter().enumerate().map(|(i, heading)| {
+            let indent = "  ".repeat(heading.level.saturating_sub(1));
+            if i == chosen {
+                format!("\x1b[7m> {indent}{}\x1b[0m", heading.text)
+            } else {
+                format!("  {indent}{}", heading.text)
+            }
+        }));
+        let top = (chosen + 3).saturating_sub(self.content_rows());
+        (lines, top)
     }
 
     fn command_key(&mut self, code: KeyCode, ctrl: bool, motion: Option<Motion>) -> ControlFlow<()> {
@@ -385,6 +461,7 @@ impl Pager {
             "q" | "quit" => return ControlFlow::Break(()),
             "n" => self.next_document(),
             "p" => self.previous_document(),
+            "toc" => self.open_contents(),
             "" => {}
             _ => self.notify(format!("unknown command: {command}")),
         }
@@ -410,6 +487,10 @@ impl Pager {
         let width = usize::from(self.term_width);
         let (lines, top) = match self.mode {
             Mode::Help(top) => (Cow::Owned(help_lines()), top),
+            Mode::Contents(chosen) => {
+                let (lines, top) = self.contents(chosen);
+                (Cow::Owned(lines), top)
+            }
             Mode::Normal | Mode::Command => (Cow::Borrowed(&self.view.lines), self.scroll),
         };
         for row in 0..self.bar_row() {
@@ -431,6 +512,7 @@ impl Pager {
         match self.mode {
             Mode::Command => return format!(":{}", self.cmd_buf),
             Mode::Help(_) => return " help  q or Esc to close".to_string(),
+            Mode::Contents(_) => return " contents  Enter to jump, q or Esc to close".to_string(),
             Mode::Normal => {}
         }
         if let Some(message) = &self.message {
@@ -439,7 +521,12 @@ impl Pager {
         let total = self.view.lines.len();
         let end = (self.scroll + self.content_rows()).min(total);
         let pct = (end * 100).checked_div(total).unwrap_or(100);
-        format!(" mdview  {}{end}/{total}  {pct}%  h for help", self.file_label())
+        let section = self.section().and_then(|i| self.view.headings.get(i));
+        let section = section.map_or_else(String::new, |h| format!("  § {}", h.text));
+        format!(
+            " mdview  {}{end}/{total}  {pct}%  h for help{section}",
+            self.file_label()
+        )
     }
 
     /// The name of the file on screen, and which one it is if there are several.
@@ -468,6 +555,7 @@ fn help_lines() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::Heading;
 
     /// A document from standard input.
     fn piped(text: &str) -> Document {
@@ -486,8 +574,19 @@ mod tests {
         }
     }
 
+    /// Lines as they are, those starting with `#` being headings.
     fn rendered(lines: Vec<String>) -> Rendered {
-        Rendered { lines }
+        let headings = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.starts_with('#'))
+            .map(|(line, text)| {
+                let level = text.len() - text.trim_start_matches('#').len();
+                let text = text[level..].trim().to_string();
+                Heading { line, level, text }
+            })
+            .collect();
+        Rendered { lines, headings }
     }
 
     /// A pager whose layout is the text's own lines.
@@ -746,6 +845,84 @@ mod tests {
         assert!(!shown.contains("01234567"), "{shown:?}");
         // The status bar too.
         assert!(shown.contains(" mdview\x1b[0m\x1b[7m›"), "{shown:?}");
+    }
+
+    /// Twenty lines, with headings on lines 2, 8 and 18.
+    fn sections() -> Pager {
+        let mut lines: Vec<String> = (0..20).map(|n| format!("line{n}")).collect();
+        lines[2] = "# One".to_string();
+        lines[8] = "## Two".to_string();
+        lines[18] = "### Three".to_string();
+        showing(5, vec![piped(&lines.join("\n"))])
+    }
+
+    #[test]
+    fn brackets_jump_between_headings() {
+        let mut p = sections();
+        assert!(!screen(&p).contains('§'));
+        // The last heading can only come as near the top as the end of the document allows.
+        for (key, scroll, section) in [(']', 2, "One"), (']', 8, "Two"), (']', 16, "Two")] {
+            let _ = press(&mut p, KeyCode::Char(key));
+            assert_eq!(p.scroll, scroll);
+            assert!(screen(&p).contains(&format!("§ {section}")), "{:?}", screen(&p));
+        }
+        let _ = press(&mut p, KeyCode::Char(']'));
+        assert!(screen(&p).contains("no next heading"));
+        for scroll in [8, 2] {
+            let _ = press(&mut p, KeyCode::Char('['));
+            assert_eq!(p.scroll, scroll);
+        }
+        let _ = press(&mut p, KeyCode::Char('['));
+        assert!(screen(&p).contains("no previous heading"));
+        assert_eq!(p.scroll, 2);
+    }
+
+    #[test]
+    fn the_contents_are_listed_by_level_and_jumped_from() {
+        let mut p = sections();
+        let _ = press(&mut p, KeyCode::Char('t'));
+        let shown = screen(&p);
+        assert!(
+            shown.contains("Contents") && shown.contains("\x1b[7m> One\x1b[0m"),
+            "{shown:?}"
+        );
+        let _ = press(&mut p, KeyCode::Char('j'));
+        let shown = screen(&p);
+        assert!(shown.contains("\x1b[7m>   Two\x1b[0m"), "{shown:?}");
+        // The list scrolls to keep the chosen one in sight.
+        let _ = press(&mut p, KeyCode::Down);
+        let _ = press(&mut p, KeyCode::Down);
+        let shown = screen(&p);
+        assert!(
+            shown.contains(">     Three") && !shown.contains("Contents"),
+            "{shown:?}"
+        );
+        let _ = press(&mut p, KeyCode::Char('k'));
+        assert!(press(&mut p, KeyCode::Enter).is_continue());
+        assert_eq!(p.scroll, 8);
+        assert!(screen(&p).contains("## Two"));
+        // It opens on the section being read.
+        type_in(&mut p, ":toc");
+        let _ = press(&mut p, KeyCode::Enter);
+        assert!(screen(&p).contains(">   Two"));
+        let _ = press(&mut p, KeyCode::Char('g'));
+        for close in [KeyCode::Char('q'), KeyCode::Esc, KeyCode::Char('t')] {
+            assert!(press(&mut p, close).is_continue(), "{close:?} quit the pager");
+            assert_eq!(p.scroll, 8, "{close:?}");
+            assert!(screen(&p).contains("## Two") && !screen(&p).contains("Contents"));
+            let _ = press(&mut p, KeyCode::Char('t'));
+        }
+    }
+
+    #[test]
+    fn a_document_without_headings_has_no_contents() {
+        let mut p = pager();
+        for key in ['t', ']', '['] {
+            let _ = press(&mut p, KeyCode::Char(key));
+            assert!(screen(&p).contains(" no "), "{key}: {:?}", screen(&p));
+            assert_eq!(p.scroll, 0);
+        }
+        assert!(press(&mut p, KeyCode::Char('q')).is_break());
     }
 
     #[test]
