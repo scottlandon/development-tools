@@ -4,6 +4,7 @@ mod args;
 mod pager;
 mod render;
 mod sanitize;
+mod search;
 mod source;
 mod table;
 mod theme;

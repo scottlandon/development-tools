@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::io::{self, Write};
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -560,6 +561,42 @@ pub(crate) fn clip(text: &str, width: usize) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// `line` with reverse video over the parts of its text in `ranges`, which are byte ranges of
+/// [`plain`]`(line)`, in order. A grapheme that is partly in one is marked whole.
+pub(crate) fn highlight(line: &str, ranges: &[Range<usize>]) -> String {
+    const ON: &str = "\x1b[7m";
+    const OFF: &str = "\x1b[27m";
+    let mut out = String::with_capacity(line.len() + ranges.len() * (ON.len() + OFF.len()));
+    let mut ranges = ranges.iter().peekable();
+    let mut at = 0;
+    let mut on = false;
+    for token in tokens(line) {
+        match token {
+            Token::Escape(escape) => {
+                out.push_str(escape);
+                // It may have been a reset.
+                if on {
+                    out.push_str(ON);
+                }
+            }
+            Token::Space(s) | Token::Glyph(s, _) => {
+                while ranges.next_if(|range| range.end <= at).is_some() {}
+                at += s.len();
+                let marked = ranges.peek().is_some_and(|range| range.start < at);
+                if marked != on {
+                    out.push_str(if marked { ON } else { OFF });
+                    on = marked;
+                }
+                out.push_str(s);
+            }
+        }
+    }
+    if on {
+        out.push_str(OFF);
+    }
+    out
+}
+
 /// Cuts a line that is too wide for the screen, marking the cut with a reversed `›`.
 pub(crate) fn truncate(line: &str, width: usize) -> Cow<'_, str> {
     if visible_width(line) <= width {
@@ -657,6 +694,38 @@ mod tests {
         assert_eq!(clip("\x1b[1mabcd\x1b[22m", 3), "\x1b[1mab…\x1b[0m");
         assert_eq!(clip("漢字漢", 4), "漢…");
         assert_eq!(clip("abc", 0), "");
+    }
+
+    #[test]
+    #[expect(clippy::single_range_in_vec_init, reason = "lists of one range are meant")]
+    fn highlighting_composes_with_styles_and_hyperlinks() {
+        assert_eq!(highlight("abcd", &[1..3]), "a\x1b[7mbc\x1b[27md");
+        assert_eq!(highlight("abcd", &[0..1, 3..4]), "\x1b[7ma\x1b[27mbc\x1b[7md\x1b[27m");
+        assert_eq!(highlight("abcd", &[]), "abcd");
+        // A reset inside a match does not end the marking, and one after it does no harm.
+        assert_eq!(
+            highlight("\x1b[1ma\x1b[0mb\x1b[3mc", &[0..2]),
+            "\x1b[1m\x1b[7ma\x1b[0m\x1b[7mb\x1b[3m\x1b[7m\x1b[27mc"
+        );
+        let open = "\x1b]8;id=1;http://x/\x1b\\";
+        let linked = format!("see {open}here{LINK_END} now");
+        assert_eq!(plain(&linked), "see here now");
+        assert_eq!(
+            highlight(&linked, &[2..6]),
+            format!("se\x1b[7me {open}\x1b[7mhe\x1b[27mre{LINK_END} now")
+        );
+        assert_eq!(visible_width(&highlight(&linked, &[2..6])), visible_width(&linked));
+    }
+
+    #[test]
+    #[expect(clippy::single_range_in_vec_init, reason = "lists of one range are meant")]
+    fn highlighting_takes_wide_characters_and_graphemes_whole() {
+        assert_eq!(highlight("漢字x", &[3..6]), "漢\x1b[7m字\x1b[27mx");
+        // An accent on its own still marks the letter it sits on.
+        assert_eq!(highlight("e\u{301}f", &[0..1]), "\x1b[7me\u{301}\x1b[27mf");
+        // Cutting the line afterwards leaves a sound marker, not a reversed tail.
+        let cut = truncate(&highlight("abcdef", &[1..6]), 4).into_owned();
+        assert_eq!(cut, "a\x1b[7mbc\x1b[0m\x1b[7m›\x1b[0m");
     }
 
     #[test]

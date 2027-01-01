@@ -1,8 +1,9 @@
 //! The full-screen pager over rendered lines, laid out again when the terminal changes width.
 
 use crate::render::Rendered;
+use crate::search::Pattern;
 use crate::source::Document;
-use crate::wrap::{truncate, visible_width};
+use crate::wrap::{self, truncate, visible_width};
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
@@ -14,8 +15,9 @@ use crossterm::terminal::{
 };
 use crossterm::{execute, queue};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 
 /// The keys, for the help screen and `--help`.
 pub(crate) const KEYS: &str = "\
@@ -23,12 +25,17 @@ pub(crate) const KEYS: &str = "\
   Space f, b            a screen down, up (PgDn PgUp, Ctrl-F Ctrl-B)
   d u, Ctrl-D Ctrl-U    half a screen down, up
   g G, Home End         the top, the bottom
+  /text ?text           search forward, back (capitals match case)
+  n N, Esc              the next, previous match; stop marking
   ] [                   the next, previous heading
   t, :toc               contents: j k to choose, Enter to jump
   :n :p                 the next, previous file (; works as :)
   h, F1                 this help
   q, :q, Ctrl-C         quit
 ";
+
+/// How many lines are left above a match that has been jumped to.
+const CONTEXT: usize = 3;
 
 /// How far one notch of the mouse wheel scrolls.
 const WHEEL_LINES: isize = 3;
@@ -58,10 +65,35 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// What the line being typed in the status bar is for.
+#[derive(Clone, Copy)]
+enum Prompt {
+    Command,
+    Search { forward: bool },
+}
+
+impl Prompt {
+    fn sign(self) -> char {
+        match self {
+            Prompt::Command => ':',
+            Prompt::Search { forward: true } => '/',
+            Prompt::Search { forward: false } => '?',
+        }
+    }
+}
+
+/// The search being repeated by `n` and `N`.
+struct Search {
+    pattern: Pattern,
+    forward: bool,
+    /// The line of the match last jumped to.
+    current: Option<usize>,
+}
+
 #[derive(Clone, Copy)]
 enum Mode {
     Normal,
-    Command,
+    Typing(Prompt),
     /// The help screen, scrolled down this far.
     Help(usize),
     /// The table of contents, with this heading chosen.
@@ -152,7 +184,10 @@ pub(crate) struct Pager {
     scroll: usize,
     term_height: u16,
     mode: Mode,
-    cmd_buf: String,
+    input: String,
+    search: Option<Search>,
+    /// Where the matches are on the lines that have any.
+    matches: BTreeMap<usize, Vec<Range<usize>>>,
     /// Shown in the status bar until the next key press.
     message: Option<String>,
     /// Whether to take over the mouse, for its wheel.
@@ -180,7 +215,9 @@ impl Pager {
             scroll: 0,
             term_height,
             mode: Mode::Normal,
-            cmd_buf: String::new(),
+            input: String::new(),
+            search: None,
+            matches: BTreeMap::new(),
             message: None,
             mouse: false,
         })
@@ -235,15 +272,44 @@ impl Pager {
     /// fraction of the way through the document, or at its end if that's where it was.
     fn resize(&mut self, width: u16, height: u16) -> io::Result<()> {
         let place = self.place();
+        let rows = self.content_rows();
         self.term_height = height;
         // Some pseudo-terminals report no width at all; keep the old layout then.
         if width == self.term_width || width == 0 {
             return Ok(());
         }
+        // The current match is the same one in the new layout: count the matches before it.
+        let current = self.search.as_ref().and_then(|s| s.current);
+        let found = current.map(|line| {
+            let before: usize = self.matches.range(..line).map(|(_, ranges)| ranges.len()).sum();
+            let on_screen = (self.scroll..self.scroll + rows).contains(&line);
+            (before, on_screen.then(|| line - self.scroll))
+        });
         self.term_width = width;
         self.relayout()?;
         self.scroll = place.scroll_in(self.view.lines.len()).min(self.max_scroll());
+        if let Some((before, row)) = found {
+            let line = self.line_of_match(before);
+            if let Some(search) = &mut self.search {
+                search.current = line;
+            }
+            // Keep it on the same row of the screen, if it was on one.
+            if let (Some(line), Some(row), false) = (line, row, place.at_end) {
+                self.scroll = line.saturating_sub(row).min(self.max_scroll());
+            }
+        }
         Ok(())
+    }
+
+    /// The line holding the match that has `before` matches ahead of it, or else the last one.
+    fn line_of_match(&self, mut before: usize) -> Option<usize> {
+        for (&line, ranges) in &self.matches {
+            if before < ranges.len() {
+                return Some(line);
+            }
+            before -= ranges.len();
+        }
+        self.matches.keys().next_back().copied()
     }
 
     /// Lays the current document out again.
@@ -251,7 +317,19 @@ impl Pager {
         if let Some(document) = self.documents.get(self.current) {
             self.view = (self.layout)(&document.text, usize::from(self.term_width))?;
         }
+        self.find_matches();
         Ok(())
+    }
+
+    fn find_matches(&mut self) {
+        self.matches.clear();
+        if let Some(search) = &self.search {
+            let found = self.view.lines.iter().enumerate().filter_map(|(i, line)| {
+                let ranges = search.pattern.find(&wrap::plain(line));
+                (!ranges.is_empty()).then_some((i, ranges))
+            });
+            self.matches.extend(found);
+        }
     }
 
     fn place(&self) -> Place {
@@ -273,6 +351,9 @@ impl Pager {
             self.current = previous;
             self.notify(format!("cannot show that file: {e}"));
             return;
+        }
+        if let Some(search) = &mut self.search {
+            search.current = None;
         }
         let place = self.places.get(index).copied().unwrap_or_default();
         self.scroll = place.scroll_in(self.view.lines.len()).min(self.max_scroll());
@@ -308,7 +389,7 @@ impl Pager {
         self.message = None;
 
         match self.mode {
-            Mode::Command => return self.command_key(code, ctrl, motion),
+            Mode::Typing(prompt) => return self.typing_key(prompt, code, ctrl, motion),
             Mode::Help(top) => self.help_key(code, motion, top),
             Mode::Contents(chosen) => self.contents_key(code, motion, chosen),
             Mode::Normal => {
@@ -331,7 +412,7 @@ impl Pager {
         match self.mode {
             Mode::Help(top) => self.mode = Mode::Help(motion.from(top, self.last_help_row())),
             Mode::Contents(chosen) => self.mode = Mode::Contents(motion.from(chosen, self.last_heading())),
-            Mode::Normal | Mode::Command => self.move_by(motion),
+            Mode::Normal | Mode::Typing(_) => self.move_by(motion),
         }
     }
 
@@ -341,7 +422,15 @@ impl Pager {
 
     fn normal_key(&mut self, code: KeyCode) -> ControlFlow<()> {
         match code {
-            KeyCode::Char(';' | ':') => self.mode = Mode::Command,
+            KeyCode::Char(';' | ':') => self.mode = Mode::Typing(Prompt::Command),
+            KeyCode::Char('/') => self.mode = Mode::Typing(Prompt::Search { forward: true }),
+            KeyCode::Char('?') => self.mode = Mode::Typing(Prompt::Search { forward: false }),
+            KeyCode::Char('n') => self.repeat_search(false),
+            KeyCode::Char('N') => self.repeat_search(true),
+            KeyCode::Esc => {
+                self.search = None;
+                self.matches.clear();
+            }
             KeyCode::Char('q') => return ControlFlow::Break(()),
             KeyCode::Char('h') | KeyCode::F(1) => self.mode = Mode::Help(0),
             KeyCode::Char('t') => self.open_contents(),
@@ -431,21 +520,23 @@ impl Pager {
         (lines, top)
     }
 
-    fn command_key(&mut self, code: KeyCode, ctrl: bool, motion: Option<Motion>) -> ControlFlow<()> {
+    fn typing_key(&mut self, prompt: Prompt, code: KeyCode, ctrl: bool, motion: Option<Motion>) -> ControlFlow<()> {
         match code {
-            KeyCode::Char(c) if !ctrl => self.cmd_buf.push(c),
+            KeyCode::Char(c) if !ctrl => self.input.push(c),
             KeyCode::Backspace => {
-                self.cmd_buf.pop();
+                self.input.pop();
             }
             KeyCode::Enter => {
-                let cmd = self.cmd_buf.trim().to_string();
+                let input = std::mem::take(&mut self.input);
                 self.mode = Mode::Normal;
-                self.cmd_buf.clear();
-                return self.run_command(&cmd);
+                match prompt {
+                    Prompt::Command => return self.run_command(input.trim()),
+                    Prompt::Search { forward } => self.start_search(&input, forward),
+                }
             }
             KeyCode::Esc => {
                 self.mode = Mode::Normal;
-                self.cmd_buf.clear();
+                self.input.clear();
             }
             _ => {
                 if let Some(motion) = motion {
@@ -454,6 +545,75 @@ impl Pager {
             }
         }
         ControlFlow::Continue(())
+    }
+
+    /// Looks for `text`, or, given none, for what was looked for last.
+    fn start_search(&mut self, text: &str, forward: bool) {
+        if !text.is_empty() {
+            self.search = Some(Search {
+                pattern: Pattern::new(text),
+                forward,
+                current: None,
+            });
+            self.find_matches();
+        } else if let Some(search) = &mut self.search {
+            search.forward = forward;
+        }
+        self.find_next(forward);
+    }
+
+    /// `n`, or with `reverse`, `N`.
+    fn repeat_search(&mut self, reverse: bool) {
+        match self.search.as_ref().map(|s| s.forward != reverse) {
+            Some(forward) => self.find_next(forward),
+            None => self.notify("no previous search".to_string()),
+        }
+    }
+
+    /// Goes to the next line with a match, from the current one if that is still on screen, and
+    /// otherwise from the edge of the screen. Past the last one, it starts again at the other end.
+    fn find_next(&mut self, forward: bool) {
+        let rows = self.content_rows();
+        let screen = self.scroll..self.scroll + rows;
+        let Some(search) = &mut self.search else { return };
+        let from = search.current.filter(|line| screen.contains(line));
+        let lines = &self.matches;
+        let ahead = if forward {
+            lines.range(from.map_or(screen.start, |line| line + 1)..).next()
+        } else {
+            lines.range(..from.unwrap_or(screen.end)).next_back()
+        };
+        let around = if forward {
+            lines.keys().next()
+        } else {
+            lines.keys().next_back()
+        };
+        let Some(line) = ahead.map(|(line, _)| line).or(around).copied() else {
+            let message = format!("pattern not found: {}", search.pattern.text());
+            self.notify(message);
+            return;
+        };
+        search.current = Some(line);
+        let sign = Prompt::Search {
+            forward: search.forward,
+        }
+        .sign();
+        let nth = lines.range(..=line).count();
+        let mut message = format!(
+            "{sign}{}  line {nth} of {} with a match",
+            search.pattern.text(),
+            lines.len()
+        );
+        if ahead.is_none() {
+            message.push_str(if forward {
+                " (wrapped to the top)"
+            } else {
+                " (wrapped to the bottom)"
+            });
+        }
+        let context = CONTEXT.min(rows.saturating_sub(1));
+        self.scroll = line.saturating_sub(context).min(self.max_scroll());
+        self.notify(message);
     }
 
     fn run_command(&mut self, command: &str) -> ControlFlow<()> {
@@ -485,18 +645,24 @@ impl Pager {
         // Nothing may pass the right edge: the terminal would wrap it over the next row, or, on
         // the last row, scroll the screen. Only code and the status bar can be that long.
         let width = usize::from(self.term_width);
+        let document = matches!(self.mode, Mode::Normal | Mode::Typing(_));
         let (lines, top) = match self.mode {
             Mode::Help(top) => (Cow::Owned(help_lines()), top),
             Mode::Contents(chosen) => {
                 let (lines, top) = self.contents(chosen);
                 (Cow::Owned(lines), top)
             }
-            Mode::Normal | Mode::Command => (Cow::Borrowed(&self.view.lines), self.scroll),
+            Mode::Normal | Mode::Typing(_) => (Cow::Borrowed(&self.view.lines), self.scroll),
         };
         for row in 0..self.bar_row() {
             queue!(out, MoveTo(0, row), Clear(ClearType::CurrentLine))?;
-            if let Some(line) = lines.get(top + usize::from(row)) {
-                write!(out, "\x1b[0m{}", truncate(line, width))?;
+            let index = top + usize::from(row);
+            if let Some(line) = lines.get(index) {
+                let line = match self.matches.get(&index) {
+                    Some(ranges) if document => Cow::Owned(wrap::highlight(line, ranges)),
+                    _ => Cow::Borrowed(line.as_str()),
+                };
+                write!(out, "\x1b[0m{}", truncate(&line, width))?;
             }
         }
 
@@ -510,7 +676,7 @@ impl Pager {
     /// What the status bar says.
     fn status(&self) -> String {
         match self.mode {
-            Mode::Command => return format!(":{}", self.cmd_buf),
+            Mode::Typing(prompt) => return format!("{}{}", prompt.sign(), self.input),
             Mode::Help(_) => return " help  q or Esc to close".to_string(),
             Mode::Contents(_) => return " contents  Enter to jump, q or Esc to close".to_string(),
             Mode::Normal => {}
@@ -555,7 +721,8 @@ fn help_lines() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::Heading;
+    use crate::render::{self, Heading};
+    use crate::theme::Theme;
 
     /// A document from standard input.
     fn piped(text: &str) -> Document {
@@ -923,6 +1090,146 @@ mod tests {
             assert_eq!(p.scroll, 0);
         }
         assert!(press(&mut p, KeyCode::Char('q')).is_break());
+    }
+
+    /// Forty lines with `needle` on lines 5, 20 and 22, the last in capitals.
+    fn haystack() -> Pager {
+        let mut lines: Vec<String> = (0..40).map(|n| format!("line{n}")).collect();
+        lines[5] = "a needle".to_string();
+        lines[20] = "needle, needle".to_string();
+        lines[22] = "NEEDLE".to_string();
+        showing(11, vec![piped(&lines.join("\n"))])
+    }
+
+    fn search(p: &mut Pager, typed: &str) {
+        type_in(p, typed);
+        assert!(press(p, KeyCode::Enter).is_continue());
+    }
+
+    /// Presses each key and checks the match it lands on: the line, and the top of the screen.
+    fn lands(p: &mut Pager, steps: &[(char, usize, usize)]) {
+        for &(key, line, scroll) in steps {
+            let _ = press(p, KeyCode::Char(key));
+            let current = p.search.as_ref().and_then(|s| s.current);
+            assert_eq!((current, p.scroll), (Some(line), scroll), "after {key}");
+        }
+    }
+
+    #[test]
+    fn a_search_jumps_near_the_top_and_n_goes_round_the_matches() {
+        let mut p = haystack();
+        search(&mut p, "/needle");
+        assert_eq!(p.scroll, 2);
+        assert!(screen(&p).contains("a \x1b[7mneedle\x1b[27m"), "{:?}", screen(&p));
+        assert!(screen(&p).contains("/needle  line 1 of 3"), "{:?}", screen(&p));
+        lands(&mut p, &[('n', 20, 17), ('n', 22, 19), ('n', 5, 2)]);
+        assert!(screen(&p).contains("wrapped to the top"));
+        lands(&mut p, &[('N', 22, 19)]);
+        assert!(screen(&p).contains("wrapped to the bottom"));
+        lands(&mut p, &[('N', 20, 17), ('N', 5, 2)]);
+        assert!(!screen(&p).contains("wrapped"));
+    }
+
+    #[test]
+    fn a_search_backward_starts_from_the_bottom_of_the_screen() {
+        let mut p = haystack();
+        let _ = press(&mut p, KeyCode::End);
+        search(&mut p, "?needle");
+        assert_eq!(p.scroll, 19);
+        assert!(screen(&p).contains("?needle  line 3 of 3"), "{:?}", screen(&p));
+        lands(&mut p, &[('n', 20, 17), ('n', 5, 2), ('N', 20, 17)]);
+    }
+
+    #[test]
+    fn once_scrolled_away_n_goes_on_from_the_screen() {
+        let mut p = haystack();
+        search(&mut p, "/needle");
+        let _ = press(&mut p, KeyCode::Char('G'));
+        lands(&mut p, &[('N', 22, 19)]);
+        let _ = press(&mut p, KeyCode::Char('g'));
+        lands(&mut p, &[('n', 5, 2)]);
+    }
+
+    #[test]
+    fn a_capital_in_the_pattern_makes_case_count() {
+        let mut p = haystack();
+        search(&mut p, "/NEEDLE");
+        assert_eq!(p.matches.keys().copied().collect::<Vec<_>>(), [22]);
+        search(&mut p, "/needle");
+        assert_eq!(p.matches.keys().copied().collect::<Vec<_>>(), [5, 20, 22]);
+        assert_eq!(p.matches[&20].len(), 2);
+    }
+
+    #[test]
+    fn what_is_not_there_is_said_not_to_be() {
+        let mut p = haystack();
+        let _ = press(&mut p, KeyCode::Down);
+        search(&mut p, "/haystack");
+        assert!(screen(&p).contains("pattern not found: haystack"));
+        assert_eq!(p.scroll, 1);
+        let _ = press(&mut p, KeyCode::Char('n'));
+        assert!(screen(&p).contains("pattern not found"));
+        let mut p = haystack();
+        for key in ['n', 'N'] {
+            let _ = press(&mut p, KeyCode::Char(key));
+            assert!(screen(&p).contains("no previous search"));
+        }
+        search(&mut p, "/");
+        assert!(p.search.is_none());
+    }
+
+    #[test]
+    fn the_pattern_can_be_edited_cancelled_and_cleared() {
+        let mut p = haystack();
+        type_in(&mut p, "/qx");
+        assert!(screen(&p).contains("/qx\x1b"));
+        let _ = press(&mut p, KeyCode::Backspace);
+        assert!(screen(&p).contains("/q\x1b"));
+        let _ = press(&mut p, KeyCode::Esc);
+        assert!(p.search.is_none() && screen(&p).contains("h for help"));
+        search(&mut p, "/needle");
+        // An empty pattern is the last one again.
+        search(&mut p, "/");
+        assert_eq!(p.search.as_ref().and_then(|s| s.current), Some(20));
+        let _ = press(&mut p, KeyCode::Esc);
+        assert!(!screen(&p).contains("\x1b[7mneedle"));
+        assert!(p.search.is_none() && p.matches.is_empty());
+    }
+
+    #[test]
+    fn matches_are_found_again_after_a_resize_and_the_current_one_stays_put() {
+        let words: Vec<String> = (0..60).map(|n| format!("word{n}")).collect();
+        let text = format!("{} **Need** 漢字 {}", words.join(" "), words.join(" "));
+        let options = render::Options {
+            color: true,
+            links: false,
+            theme: Theme::Dark,
+            width: 40,
+        };
+        let layout = move |text: &str, width| render::render_lines(text, &render::Options { width, ..options });
+        let mut p = Pager::new(40, 6, vec![piped(&text)], layout).unwrap();
+        search(&mut p, "/漢字");
+        let row_of = |p: &Pager| {
+            let line = p.search.as_ref().and_then(|s| s.current).unwrap();
+            assert!(wrap::plain(&p.view.lines[line]).contains("漢字"));
+            line - p.scroll
+        };
+        let row = row_of(&p);
+        for width in [20, 75, 33] {
+            p.resize(width, 6).unwrap();
+            assert_eq!(p.matches.len(), 1, "{width}");
+            assert_eq!(row_of(&p), row, "{width}");
+            assert!(screen(&p).contains("\x1b[7m漢字\x1b[27m"), "{width}: {:?}", screen(&p));
+        }
+    }
+
+    #[test]
+    fn a_search_carries_over_to_the_next_file() {
+        let mut p = showing(5, vec![file("a.md", "x\nneedle"), file("b.md", "needle\ny")]);
+        search(&mut p, "/needle");
+        search(&mut p, ":n");
+        assert_eq!(p.matches.keys().copied().collect::<Vec<_>>(), [0]);
+        assert!(screen(&p).contains("\x1b[7mneedle"));
     }
 
     #[test]

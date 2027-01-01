@@ -108,6 +108,9 @@ An unrecognised terminal without OSC 8 support would show only the words; `--lin
 | `b` / `PgUp` / `Ctrl-B` | Up one screen |
 | `d` / `u`, `Ctrl-D` / `Ctrl-U` | Down / up half a screen |
 | `g` / `G`, `Home` / `End` | Jump to the start or end |
+| `/text` / `?text` | Search forward / backward; see [Searching](#searching) |
+| `n` / `N` | Repeat the search, the same way / the other way |
+| `Esc` | Stop highlighting matches |
 | `]` / `[` | Next / previous heading |
 | `t` or `:toc` | Table of contents: `j` / `k` or arrows choose, `Enter` jumps, `Esc` or `q` closes |
 | `:n` / `:p` | Next / previous file |
@@ -116,6 +119,14 @@ An unrecognised terminal without OSC 8 support would show only the words; `--lin
 | `:` or `;` | Open the command line: `n`, `p`, `toc`, `q` (or `quit`), then `Enter`; `Esc` cancels |
 
 The status bar ends with the heading of the section at the top of the screen.
+
+### Searching
+
+Type `/` (or `?` to look backward), the text, and `Enter`; `Backspace` edits and `Esc` cancels. The search is for
+plain text, not a pattern. It ignores case unless what you typed has a capital in it. It looks at the text as it is on
+screen (so a level-one heading is in capitals there), one line at a time: a phrase wrapped over two lines isn't found.
+All matches are highlighted, the view jumps so that the next one is near the top, and past the last it carries on from
+the other end, saying so. An empty `/` repeats the last search.
 
 ### Mouse
 
