@@ -181,3 +181,120 @@ impl Pager {
         out.flush()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ten lines in a five-row terminal: four rows of content and the status bar.
+    fn pager() -> Pager {
+        Pager::new((0..10).map(|n| format!("line{n}")).collect(), 5)
+    }
+
+    fn press(pager: &mut Pager, code: KeyCode) -> ControlFlow<()> {
+        pager.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn ctrl(pager: &mut Pager, c: char) -> ControlFlow<()> {
+        pager.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+    }
+
+    fn type_in(pager: &mut Pager, text: &str) {
+        for c in text.chars() {
+            assert!(press(pager, KeyCode::Char(c)).is_continue(), "{c} quit the pager");
+        }
+    }
+
+    fn screen(pager: &Pager) -> String {
+        let mut out = Vec::new();
+        pager.draw(&mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn scrolling_stops_at_both_ends() {
+        let mut p = pager();
+        for (code, scroll) in [
+            (KeyCode::Up, 0),
+            (KeyCode::Down, 1),
+            (KeyCode::Char('j'), 2),
+            (KeyCode::Char('k'), 1),
+            (KeyCode::PageDown, 5),
+            (KeyCode::PageDown, 6),
+            (KeyCode::Down, 6),
+            (KeyCode::PageUp, 2),
+            (KeyCode::End, 6),
+            (KeyCode::Home, 0),
+        ] {
+            assert!(press(&mut p, code).is_continue());
+            assert_eq!(p.scroll, scroll, "after {code:?}");
+        }
+    }
+
+    #[test]
+    fn scrolling_up_after_the_terminal_grew_lands_inside_the_document() {
+        let mut p = pager();
+        let _ = press(&mut p, KeyCode::End);
+        p.term_height = 9;
+        let _ = press(&mut p, KeyCode::Up);
+        assert_eq!(p.scroll, 2);
+    }
+
+    #[test]
+    fn q_and_ctrl_c_quit() {
+        assert!(press(&mut pager(), KeyCode::Char('q')).is_break());
+        assert!(ctrl(&mut pager(), 'c').is_break());
+        let mut p = pager();
+        type_in(&mut p, ";");
+        assert!(ctrl(&mut p, 'c').is_break());
+    }
+
+    #[test]
+    fn command_mode_runs_q_and_quit_only() {
+        for (command, quits) in [("q", true), ("quit", true), (" q ", true), ("x", false), ("", false)] {
+            let mut p = pager();
+            type_in(&mut p, ";");
+            type_in(&mut p, command);
+            assert_eq!(press(&mut p, KeyCode::Enter).is_break(), quits, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn command_mode_can_be_edited_and_cancelled() {
+        let mut p = pager();
+        type_in(&mut p, ";qjk");
+        assert!(screen(&p).contains(":qjk"));
+        let _ = press(&mut p, KeyCode::Backspace);
+        let _ = ctrl(&mut p, 'h');
+        assert!(screen(&p).contains(":q\x1b"));
+        let _ = press(&mut p, KeyCode::Esc);
+        assert!(screen(&p).contains("; to enter command"));
+        assert_eq!(p.scroll, 0);
+        type_in(&mut p, ";");
+        assert!(ctrl(&mut p, 'j').is_continue(), "an empty command does nothing");
+    }
+
+    #[test]
+    fn esc_outside_command_mode_does_nothing() {
+        let mut p = pager();
+        assert!(press(&mut p, KeyCode::Esc).is_continue());
+        assert_eq!(p.scroll, 0);
+    }
+
+    #[test]
+    fn the_screen_shows_the_visible_lines_and_position() {
+        let mut p = pager();
+        let first = screen(&p);
+        assert!(first.contains("line3") && !first.contains("line4"), "{first:?}");
+        assert!(first.contains(" mdview  4/10  40%"), "{first:?}");
+        let _ = press(&mut p, KeyCode::End);
+        let last = screen(&p);
+        assert!(last.contains("line9") && !last.contains("line5"), "{last:?}");
+        assert!(last.contains(" mdview  10/10  100%"), "{last:?}");
+    }
+
+    #[test]
+    fn an_empty_document_is_at_one_hundred_percent() {
+        assert!(screen(&Pager::new(Vec::new(), 5)).contains("0/0  100%"));
+    }
+}

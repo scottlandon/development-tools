@@ -355,3 +355,153 @@ impl Renderer {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WIDTH: usize = 40;
+
+    /// The rendered bytes, styling included. Colour is forced on so `NO_COLOR` can't change the result.
+    fn ansi(markdown: &str) -> String {
+        crossterm::style::force_color_output(true);
+        let mut out = Vec::new();
+        render(markdown, WIDTH, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// The rendered text with every `ESC [ … m` removed.
+    fn plain(markdown: &str) -> String {
+        let styled = ansi(markdown);
+        let mut parts = styled.split("\x1b[");
+        let mut text = parts.next().unwrap_or_default().to_string();
+        for part in parts {
+            text.push_str(part.split_once('m').map_or(part, |(_, rest)| rest));
+        }
+        text
+    }
+
+    /// Non-empty lines of [`plain`].
+    fn lines(markdown: &str) -> Vec<String> {
+        plain(markdown)
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Distinct 24-bit foreground colours, which only the syntax highlighter emits.
+    fn highlight_colours(styled: &str) -> std::collections::BTreeSet<&str> {
+        styled
+            .split("\x1b[38;2;")
+            .skip(1)
+            .filter_map(|s| s.split_once('m').map(|(colour, _)| colour))
+            .collect()
+    }
+
+    #[test]
+    fn a_level_one_heading_is_uppercased_coloured_and_underlined() {
+        assert_eq!(lines("# Title"), ["# TITLE", "═══════"]);
+        assert!(ansi("# Title").contains("\x1b[38;5;13m\x1b[1m# TITLE"));
+    }
+
+    #[test]
+    fn lower_headings_keep_their_case_and_only_level_two_is_underlined() {
+        assert_eq!(lines("## Sub"), ["## Sub", "──────"]);
+        assert_eq!(lines("### Three"), ["### Three"]);
+        assert_eq!(lines("###### Six"), ["###### Six"]);
+    }
+
+    #[test]
+    fn code_and_links_stay_inside_their_heading() {
+        assert_eq!(
+            lines("### The `--print` [flag](http://x/A)"),
+            ["### The `--print` flag (http://x/A)"]
+        );
+        assert_eq!(
+            lines("# Use `--Print` [now](http://x/Path)")[0],
+            "# USE `--Print` NOW (http://x/Path)"
+        );
+    }
+
+    #[test]
+    fn inline_styles_are_switched_on_and_off() {
+        let out = ansi("a **bold** *slanted* ~~gone~~ `code`");
+        assert!(out.contains("\x1b[1mbold\x1b[22m"), "{out:?}");
+        assert!(out.contains("\x1b[3mslanted\x1b[23m"), "{out:?}");
+        assert!(out.contains("\x1b[9mgone\x1b[29m"), "{out:?}");
+        assert!(out.contains("\x1b[38;5;14m`code`\x1b[0m"), "{out:?}");
+    }
+
+    #[test]
+    fn unordered_lists_nest_by_indentation() {
+        assert_eq!(
+            lines("- one\n- two\n  - inner\n- three\n"),
+            ["• one", "• two", "  • inner", "• three"]
+        );
+    }
+
+    #[test]
+    fn ordered_lists_count_from_their_first_number() {
+        assert_eq!(
+            lines("3. c\n4. d\n   1. inner\n5. e\n"),
+            ["3. c", "4. d", "  1. inner", "5. e"]
+        );
+    }
+
+    #[test]
+    fn task_lists_show_boxes() {
+        assert_eq!(lines("- [x] done\n- [ ] todo\n"), ["• ☑ done", "• ☐ todo"]);
+    }
+
+    #[test]
+    fn blockquotes_are_prefixed_once_per_level() {
+        assert_eq!(lines("> quoted\n> text"), ["│ quoted text"]);
+        assert_eq!(lines("> > deeper"), ["│ │ deeper"]);
+    }
+
+    #[test]
+    fn a_known_language_is_highlighted_inside_a_labelled_border() {
+        let markdown = "```rust\nfn main() { let x = \"s\"; }\n```";
+        let out = lines(markdown);
+        assert!(out[0].starts_with("┌─ rust ───"), "{out:?}");
+        assert_eq!(out[1], "  fn main() { let x = \"s\"; }");
+        assert!(out[2].starts_with("└───"), "{out:?}");
+        assert!(highlight_colours(&ansi(markdown)).len() > 1);
+    }
+
+    #[test]
+    fn an_unknown_language_falls_back_to_plain_text() {
+        let markdown = "```nosuchlanguage\nfn main() { let x = \"s\"; }\n```";
+        assert_eq!(lines(markdown)[1], "  fn main() { let x = \"s\"; }");
+        assert_eq!(highlight_colours(&ansi(markdown)).len(), 1);
+    }
+
+    #[test]
+    fn a_code_block_without_a_language_has_a_plain_border() {
+        let out = lines("```\n# not a heading\n```");
+        assert_eq!(out[0], format!("┌{}", "─".repeat(WIDTH)));
+        assert_eq!(out[1], "  # not a heading");
+    }
+
+    #[test]
+    fn tables_separate_cells_with_bars_and_embolden_the_head() {
+        let markdown = "| a | b |\n|---|---|\n| 1 | 2 |\n";
+        assert_eq!(lines(markdown), ["│ a│ b│", "│ 1│ 2│"]);
+        assert!(ansi(markdown).contains("\x1b[1m│ a"));
+    }
+
+    #[test]
+    fn links_show_their_address_and_images_their_source() {
+        assert_eq!(
+            lines("see [the site](https://example.com) now"),
+            ["see the site (https://example.com) now"]
+        );
+        assert!(plain("![alt](pic.png)").contains("[image: pic.png]"));
+    }
+
+    #[test]
+    fn a_rule_spans_the_width() {
+        assert_eq!(lines("---"), ["─".repeat(WIDTH)]);
+    }
+}
