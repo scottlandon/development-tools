@@ -31,6 +31,7 @@ Options:
                     MDVIEW_THEME sets it too
       --pager       Open the pager even for a document that fits on the screen
   -P, --no-pager    Never open the pager
+      --follow      Show a file in the pager again whenever it is written to
       --mouse       Scroll the pager with the mouse wheel. Selecting text and
                     clicking links then usually need Shift (Option on a Mac)
   -h, --help        Print this help
@@ -74,6 +75,8 @@ pub(crate) struct Args {
     links: When,
     theme: Option<Theme>,
     pub(crate) paging: Paging,
+    /// Watch the files for changes.
+    pub(crate) follow: bool,
     /// Capture the mouse in the pager.
     pub(crate) mouse: bool,
     files: Vec<OsString>,
@@ -133,6 +136,9 @@ impl Args {
 
     /// How to render for `width` columns, or what is wrong with the environment.
     pub(crate) fn options(&self, env: &Environment, width: usize) -> Result<render::Options, String> {
+        if self.follow && !env.stdout_is_terminal {
+            return Err("--follow needs a terminal on standard output".to_string());
+        }
         let color = match self.color {
             When::Always => true,
             When::Never => false,
@@ -192,6 +198,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
         match flag {
             "--pager" if inline.is_none() => parsed.paging = Paging::Always,
             "-P" | "--no-pager" if inline.is_none() => parsed.paging = Paging::Never,
+            "--follow" if inline.is_none() => parsed.follow = true,
             "--mouse" if inline.is_none() => parsed.mouse = true,
             "-h" | "--help" if inline.is_none() => return Ok(Command::Help),
             "-V" | "--version" if inline.is_none() => return Ok(Command::Version),
@@ -204,6 +211,12 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
             }
             _ => return Err(unexpected()),
         }
+    }
+    if parsed.follow && parsed.inputs().iter().any(|input| input == source::STDIN) {
+        return Err("--follow needs a file: standard input cannot be watched".to_string());
+    }
+    if parsed.follow && parsed.paging == Paging::Never {
+        return Err("--follow needs the pager, which --no-pager turns off".to_string());
     }
     Ok(Command::View(parsed))
 }
@@ -328,6 +341,25 @@ mod tests {
         assert!(command(&["--pager=yes"]).is_err());
         assert!(!view(&[]).mouse);
         assert!(view(&["--mouse"]).mouse);
+    }
+
+    #[test]
+    fn following_needs_files_the_pager_and_a_terminal() {
+        assert!(view(&["--follow", "a.md", "b.md"]).follow);
+        for (args, message) in [
+            (&["--follow"][..], "standard input"),
+            (&["--follow", "-"], "standard input"),
+            (&["a.md", "-", "--follow"], "standard input"),
+            (&["--follow", "a.md", "-P"], "--no-pager"),
+            (&["--follow=yes", "a.md"], "unexpected argument"),
+        ] {
+            let error = command(args).unwrap_err();
+            assert!(error.contains(message), "{args:?}: {error}");
+        }
+        let follow = view(&["--follow", "a.md"]);
+        assert!(follow.options(&environment(true, &[]), 80).is_ok());
+        let error = follow.options(&environment(false, &[]), 80).err().unwrap();
+        assert!(error.contains("terminal"), "{error}");
     }
 
     #[test]

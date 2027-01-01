@@ -3,9 +3,10 @@
 
 use crate::sanitize;
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// The argument that stands for standard input.
 pub(crate) const STDIN: &str = "-";
@@ -17,33 +18,80 @@ pub(crate) struct Document {
     pub(crate) text: String,
     /// The file it was read from, unless it came from standard input.
     pub(crate) path: Option<PathBuf>,
+    /// How the file was when it was read.
+    pub(crate) stamp: Option<Stamp>,
+}
+
+/// Enough about a file to tell whether it has been written to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl Stamp {
+    fn of(metadata: &Metadata) -> Self {
+        Stamp {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        }
+    }
+}
+
+impl Document {
+    /// Reads the file again if it has been written to since it was last read, and says whether
+    /// that changed the text. On an error the old text is kept.
+    pub(crate) fn refresh(&mut self) -> io::Result<bool> {
+        let Some(path) = &self.path else { return Ok(false) };
+        // Looked at by name first: opening what has become a pipe would wait for a writer.
+        let metadata = std::fs::metadata(path)?;
+        if !metadata.is_file() {
+            return Err(io::Error::other("not a regular file"));
+        }
+        if self.stamp == Some(Stamp::of(&metadata)) {
+            return Ok(false);
+        }
+        let (text, stamp) = read_file(path)?;
+        self.stamp = Some(stamp);
+        let changed = text != self.text;
+        self.text = text;
+        Ok(changed)
+    }
 }
 
 /// Reads what `arg` names, or says why it can't, naming it.
 pub(crate) fn load(arg: &OsStr) -> Result<Document, String> {
-    let (name, path, text) = if arg == STDIN {
+    let (name, path, read) = if arg == STDIN {
         let mut text = String::new();
-        let read = io::stdin().read_to_string(&mut text).map(|_| text);
+        let read = io::stdin().read_to_string(&mut text).map(|_| (text, None));
         ("standard input".to_string(), None, read)
     } else {
         let path = Path::new(arg);
-        (sanitize::name(arg), Some(path.to_path_buf()), read_file(path))
+        let read = read_file(path).map(|(text, stamp)| (text, Some(stamp)));
+        (sanitize::name(arg), Some(path.to_path_buf()), read)
     };
-    match text {
-        Ok(text) => Ok(Document { name, text, path }),
+    match read {
+        Ok((text, stamp)) => Ok(Document {
+            name,
+            text,
+            path,
+            stamp,
+        }),
         Err(e) => Err(format!("{name}: {e}")),
     }
 }
 
-/// The text of the file at `path`, read through the one handle that was checked.
-pub(crate) fn read_file(path: &Path) -> io::Result<String> {
+/// The text of the file at `path`, read through the one handle that was checked, and how it was
+/// just before: a write during the read then shows as a change later.
+fn read_file(path: &Path) -> io::Result<(String, Stamp)> {
     let mut file = File::open(path)?;
-    if file.metadata()?.is_dir() {
+    let metadata = file.metadata()?;
+    if metadata.is_dir() {
         return Err(io::Error::new(io::ErrorKind::IsADirectory, "is a directory"));
     }
     let mut text = String::new();
     file.read_to_string(&mut text)?;
-    Ok(text)
+    Ok((text, Stamp::of(&metadata)))
 }
 
 #[cfg(test)]
@@ -72,6 +120,64 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_change_is_noticed_by_length_or_time() {
+        let dir = Scratch::new();
+        let path = dir.path("a.md");
+        std::fs::write(&path, "one\n").unwrap();
+        let mut document = load(path.as_os_str()).unwrap();
+        assert!(!document.refresh().unwrap());
+
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        assert!(document.refresh().unwrap());
+        assert_eq!(document.text, "one\ntwo\n");
+        assert!(!document.refresh().unwrap());
+
+        // The same length, written later.
+        std::fs::write(&path, "one\n2wo\n").unwrap();
+        let later = SystemTime::now() + std::time::Duration::from_secs(5);
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert!(document.refresh().unwrap());
+        assert_eq!(document.text, "one\n2wo\n");
+
+        // Touched, but the same.
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(later + std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(!document.refresh().unwrap());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_again_keeps_its_old_text() {
+        let dir = Scratch::new();
+        let path = dir.path("a.md");
+        std::fs::write(&path, "old\n").unwrap();
+        let mut document = load(path.as_os_str()).unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(document.refresh().is_err());
+        std::fs::create_dir(&path).unwrap();
+        assert!(document.refresh().is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, [0xff; 9]).unwrap();
+        assert!(document.refresh().is_err());
+        assert_eq!(document.text, "old\n");
+
+        // Put back by an editor that saves by renaming.
+        std::fs::write(dir.path("new"), "new\n").unwrap();
+        std::fs::rename(dir.path("new"), &path).unwrap();
+        assert!(document.refresh().unwrap());
+        assert_eq!(document.text, "new\n");
     }
 
     #[test]

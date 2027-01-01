@@ -67,6 +67,13 @@ fn view(args: &Args, options: render::Options) -> ExitCode {
         }
     }
     let all_read = failures.is_empty();
+    let unwatchable = |d: &&Document| d.path.as_ref().is_some_and(|p| !p.is_file());
+    if args.follow
+        && let Some(document) = documents.iter().find(unwatchable)
+    {
+        eprintln!("mdview: {}: --follow needs a regular file", document.name);
+        return ExitCode::FAILURE;
+    }
     if documents.is_empty() {
         return ExitCode::FAILURE;
     }
@@ -104,12 +111,16 @@ fn show(
     };
 
     // When piped, stream directly without the pager
-    if !io::stdout().is_terminal() || paging == Paging::Never || (paging == Paging::Auto && short()?) {
+    // A file being followed may yet grow past the screen.
+    let fits = paging == Paging::Auto && !args.follow && short()?;
+    if !io::stdout().is_terminal() || paging == Paging::Never || fits {
         return print(&documents, several, &options, &mut io::stdout().lock());
     }
 
     let layout = move |markdown: &str, width| render::render_lines(markdown, &render::Options { width, ..options });
-    let mut pager = Pager::new(term_width, term_height, documents, layout)?.with_mouse(args.mouse);
+    let mut pager = Pager::new(term_width, term_height, documents, layout)?
+        .with_mouse(args.mouse)
+        .with_follow(args.follow);
     if let Some(notice) = notice {
         pager.notify(notice);
     }

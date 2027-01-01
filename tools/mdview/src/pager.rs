@@ -18,6 +18,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::ops::{ControlFlow, Range};
+use std::time::Duration;
 
 /// The keys, for the help screen and `--help`.
 pub(crate) const KEYS: &str = "\
@@ -37,6 +38,9 @@ pub(crate) const KEYS: &str = "\
 
 /// How many lines are left above a match that has been jumped to.
 const CONTEXT: usize = 3;
+
+/// How often a followed file is looked at.
+const FOLLOW_INTERVAL: Duration = Duration::from_millis(500);
 
 /// How far one key press moves code sideways.
 const SIDE_STEP: usize = 8;
@@ -198,6 +202,10 @@ pub(crate) struct Pager {
     message: Option<String>,
     /// Whether to take over the mouse, for its wheel.
     mouse: bool,
+    /// Whether to watch the file on screen for changes.
+    follow: bool,
+    /// Why the followed file could not be read again.
+    lost: Option<String>,
 }
 
 impl Pager {
@@ -227,6 +235,8 @@ impl Pager {
             matches: BTreeMap::new(),
             message: None,
             mouse: false,
+            follow: false,
+            lost: None,
         })
     }
 
@@ -234,6 +244,12 @@ impl Pager {
     /// text with it, so this is only done when asked for.
     pub(crate) fn with_mouse(mut self, mouse: bool) -> Self {
         self.mouse = mouse;
+        self
+    }
+
+    /// Shows the file on screen again whenever it is written to.
+    pub(crate) fn with_follow(mut self, follow: bool) -> Self {
+        self.follow = follow;
         self
     }
 
@@ -254,24 +270,84 @@ impl Pager {
     }
 
     fn event_loop(&mut self, out: &mut impl Write) -> io::Result<()> {
+        // Whether the screen needs drawing again.
+        let mut stale = true;
         loop {
             // Refresh size each iteration to handle terminal resizes
             if let Ok((width, height)) = terminal::size() {
                 self.resize(width, height)?;
             }
+            stale |= self.check_file();
 
-            self.draw(out)?;
+            if stale {
+                self.draw(out)?;
+            }
+
+            // Between events, a followed file is looked at every so often.
+            if self.follow && !event::poll(FOLLOW_INTERVAL)? {
+                stale = false;
+                continue;
+            }
 
             // Anything else (a resize, say) just redraws.
+            stale = true;
             match event::read()? {
                 TermEvent::Key(key) if key.kind != KeyEventKind::Release => {
                     if self.handle_key(key).is_break() {
                         return Ok(());
                     }
                 }
-                TermEvent::Mouse(mouse) => self.handle_mouse(mouse.kind),
+                // A captured mouse reports every movement, most of which change nothing.
+                TermEvent::Mouse(mouse) => stale = self.handle_mouse(mouse.kind),
                 _ => {}
             }
+        }
+    }
+
+    /// Reads a followed file again if it has changed; says whether the screen is out of date. The
+    /// view stays on the same lines, or at the end if that's where it was.
+    fn check_file(&mut self) -> bool {
+        if !self.follow {
+            return false;
+        }
+        let Some(document) = self.documents.get_mut(self.current) else {
+            return false;
+        };
+        match document.refresh() {
+            Ok(changed) => {
+                let found_again = self.lost.take().is_some();
+                if changed {
+                    self.reload();
+                }
+                changed || found_again
+            }
+            Err(e) => {
+                let lost = Some(format!("{}: {e}", document.name));
+                let news = self.lost != lost;
+                self.lost = lost;
+                news
+            }
+        }
+    }
+
+    /// Lays out the new text of the document on screen.
+    fn reload(&mut self) {
+        let at_end = self.place().at_end;
+        if let Err(e) = self.relayout() {
+            self.notify(format!("cannot show the new text: {e}"));
+            return;
+        }
+        // The line of the current match may now hold something else.
+        if let Some(search) = &mut self.search {
+            search.current = None;
+        }
+        self.scroll = if at_end { usize::MAX } else { self.scroll }.min(self.max_scroll());
+        if let Mode::Contents(chosen) = self.mode {
+            self.mode = if self.view.headings.is_empty() {
+                Mode::Normal
+            } else {
+                Mode::Contents(chosen.min(self.last_heading()))
+            };
         }
     }
 
@@ -456,19 +532,27 @@ impl Pager {
         ControlFlow::Continue(())
     }
 
-    fn handle_mouse(&mut self, kind: MouseEventKind) {
+    /// Applies what the mouse did; says whether anything may have changed.
+    fn handle_mouse(&mut self, kind: MouseEventKind) -> bool {
         let motion = match kind {
             MouseEventKind::ScrollUp => Motion::By(-WHEEL_LINES),
             MouseEventKind::ScrollDown => Motion::By(WHEEL_LINES),
-            MouseEventKind::ScrollLeft => return self.shift_left(),
-            MouseEventKind::ScrollRight => return self.shift_right(),
-            _ => return,
+            MouseEventKind::ScrollLeft => {
+                self.shift_left();
+                return true;
+            }
+            MouseEventKind::ScrollRight => {
+                self.shift_right();
+                return true;
+            }
+            _ => return false,
         };
         match self.mode {
             Mode::Help(top) => self.mode = Mode::Help(motion.from(top, self.last_help_row())),
             Mode::Contents(chosen) => self.mode = Mode::Contents(motion.from(chosen, self.last_heading())),
             Mode::Normal | Mode::Typing(_) => self.move_by(motion),
         }
+        true
     }
 
     fn move_by(&mut self, motion: Motion) {
@@ -742,6 +826,9 @@ impl Pager {
             Mode::Contents(_) => return " contents  Enter to jump, q or Esc to close".to_string(),
             Mode::Normal => {}
         }
+        if let Some(lost) = &self.lost {
+            return format!(" {lost} (still watching)");
+        }
         if let Some(message) = &self.message {
             return format!(" {message}");
         }
@@ -755,8 +842,9 @@ impl Pager {
         };
         let section = self.section().and_then(|i| self.view.headings.get(i));
         let section = section.map_or_else(String::new, |h| format!("  § {}", h.text));
+        let following = if self.follow { "following  " } else { "" };
         format!(
-            " mdview  {}{end}/{total}  {pct}%{sideways}  h for help{section}",
+            " mdview  {}{following}{end}/{total}  {pct}%{sideways}  h for help{section}",
             self.file_label()
         )
     }
@@ -788,6 +876,7 @@ fn help_lines() -> Vec<String> {
 mod tests {
     use super::*;
     use crate::render::{self, Heading};
+    use crate::source::{self, tests::Scratch};
     use crate::theme::Theme;
 
     /// A document from standard input.
@@ -796,6 +885,7 @@ mod tests {
             name: "standard input".to_string(),
             text: text.to_string(),
             path: None,
+            stamp: None,
         }
     }
 
@@ -963,8 +1053,8 @@ mod tests {
         p.handle_mouse(MouseEventKind::ScrollDown);
         p.handle_mouse(MouseEventKind::ScrollDown);
         assert_eq!(p.scroll, 6);
-        p.handle_mouse(MouseEventKind::ScrollUp);
-        p.handle_mouse(MouseEventKind::Moved);
+        assert!(p.handle_mouse(MouseEventKind::ScrollUp));
+        assert!(!p.handle_mouse(MouseEventKind::Moved));
         assert_eq!(p.scroll, 3);
         let _ = press(&mut p, KeyCode::Char('h'));
         p.handle_mouse(MouseEventKind::ScrollDown);
@@ -1363,6 +1453,80 @@ mod tests {
         search(&mut p, "/0123");
         assert_eq!(p.shift, 0);
         assert!(screen(&p).contains("\x1b[7m0123\x1b[27m"), "{:?}", screen(&p));
+    }
+
+    /// A pager following a file that starts with `text`.
+    fn following(text: &str) -> (Scratch, Pager) {
+        let dir = Scratch::new();
+        std::fs::write(dir.path("a.md"), text).unwrap();
+        let document = source::load(dir.path("a.md").as_os_str()).unwrap();
+        (dir, showing(5, vec![document]).with_follow(true))
+    }
+
+    #[test]
+    fn a_followed_file_is_shown_again_when_it_changes() {
+        let (dir, mut p) = following(&numbered("line", 10));
+        assert!(!p.check_file(), "nothing has happened");
+        assert!(p.status().contains("following  4/10"), "{}", p.status());
+
+        // Away from the end, the view stays where it is.
+        let _ = press(&mut p, KeyCode::Down);
+        std::fs::write(dir.path("a.md"), numbered("line", 20)).unwrap();
+        assert!(p.check_file());
+        assert_eq!((p.scroll, p.view.lines.len()), (1, 20));
+
+        // At the end, it stays at the end.
+        let _ = press(&mut p, KeyCode::End);
+        std::fs::write(dir.path("a.md"), numbered("line", 30)).unwrap();
+        assert!(p.check_file());
+        assert_eq!(p.scroll, 26);
+        assert!(screen(&p).contains("line29"));
+
+        // A file that shrinks is not scrolled past.
+        std::fs::write(dir.path("a.md"), "short").unwrap();
+        assert!(p.check_file());
+        assert_eq!(p.scroll, 0);
+        assert!(screen(&p).contains("short"));
+    }
+
+    #[test]
+    fn a_followed_file_that_goes_away_is_waited_for() {
+        let (dir, mut p) = following("here");
+        std::fs::remove_file(dir.path("a.md")).unwrap();
+        assert!(p.check_file());
+        assert!(!p.check_file(), "said once");
+        assert!(
+            screen(&p).contains("here") && p.status().contains("still watching"),
+            "{}",
+            p.status()
+        );
+        std::fs::write(dir.path("a.md"), "back").unwrap();
+        assert!(p.check_file());
+        assert!(screen(&p).contains("back") && !p.status().contains("watching"));
+    }
+
+    #[test]
+    fn a_change_keeps_the_search_and_mends_the_contents() {
+        let (dir, mut p) = following("# A\nx\n# B\nneedle");
+        search(&mut p, "/needle");
+        let _ = press(&mut p, KeyCode::Char('t'));
+        let _ = press(&mut p, KeyCode::End);
+        std::fs::write(dir.path("a.md"), "needle\n# A\nand more text").unwrap();
+        assert!(p.check_file());
+        assert_eq!(p.matches.keys().copied().collect::<Vec<_>>(), [0]);
+        assert!(screen(&p).contains("> A"), "{:?}", screen(&p));
+        std::fs::write(dir.path("a.md"), "no headings").unwrap();
+        assert!(p.check_file());
+        assert!(screen(&p).contains("no headings") && !screen(&p).contains("Contents"));
+    }
+
+    #[test]
+    fn files_are_not_watched_unless_asked() {
+        let (dir, mut p) = following("old");
+        p.follow = false;
+        std::fs::write(dir.path("a.md"), "newer").unwrap();
+        assert!(!p.check_file());
+        assert!(screen(&p).contains("old"));
     }
 
     #[test]

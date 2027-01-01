@@ -54,6 +54,13 @@ mdview --color=always README.md | less -R       # keep the colours through a pip
 In a terminal, mdview opens a full-screen pager, unless there is a single input that fits on the screen, which it
 prints and leaves (like `less -F`). `--pager` opens the pager anyway, and `--no-pager` (`-P`) never does.
 
+### Following a file
+
+`mdview --follow notes.md` opens the pager and shows the file again whenever it is written to, checking its size and
+modification time twice a second. Your place is kept; at the end of the file, you stay at the end. If the file goes
+away, as it may for a moment while an editor saves it, the last text stays up until it is back. With several files, the
+one on screen is the one watched. It needs regular files and a terminal: standard input can't be followed.
+
 ### Files
 
 Files are opened for reading only. With no file, or for `-`, mdview reads standard input; `--` ends the options, for a
@@ -78,6 +85,7 @@ Printed text is wrapped to the terminal's width, or to 80 columns if there is no
 | `--theme=dark\|light` | Match your terminal's background. Default `dark`. The `MDVIEW_THEME` environment variable sets it too; the flag wins. |
 | `--pager` | Use the pager even for a document that fits on the screen. |
 | `-P`, `--no-pager` | Never use the pager: print and exit. |
+| `--follow` | Watch a file and show it again when it changes; see [Following a file](#following-a-file). |
 | `--mouse` | Let the wheel scroll the pager; see [Mouse](#mouse). |
 | `-h`, `--help` / `-V`, `--version` | Print help or the version. |
 

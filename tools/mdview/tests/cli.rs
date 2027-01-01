@@ -114,6 +114,20 @@ fn asking_for_no_pager_or_the_pager_changes_nothing_in_a_pipe() {
 }
 
 #[test]
+fn following_standard_input_or_into_a_pipe_is_a_usage_error() {
+    for (args, reason) in [
+        (&["--follow"][..], "standard input"),
+        (&["--follow", "-"], "standard input"),
+        (&["--follow", FIXTURE], "terminal"),
+    ] {
+        let out = run(args, SAMPLE);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert_eq!(stdout(&out), "");
+        assert!(stderr(&out).contains(reason), "{args:?}: {out:?}");
+    }
+}
+
+#[test]
 fn version_and_help() {
     let version = run(&["--version"], "");
     assert!(version.status.success());
