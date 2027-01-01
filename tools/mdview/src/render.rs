@@ -40,12 +40,30 @@ pub(crate) fn render(markdown: &str, options: &Options, out: &mut impl Write) ->
         Syntax::ENABLE_TABLES | Syntax::ENABLE_FOOTNOTES | Syntax::ENABLE_STRIKETHROUGH | Syntax::ENABLE_TASKLISTS;
     // CR and CR LF end lines too; left in, they would be spelled out as `^M`.
     let markdown = markdown.replace("\r\n", "\n").replace('\r', "\n");
+    let markdown = without_front_matter(&markdown);
     let mut renderer = Renderer::new(*options);
     let quote_bar = format!("{}│{} ", renderer.sgr(renderer.palette.muted), renderer.sgr("0"));
     let mut out = Wrapper::new(out, options.width, quote_bar);
     // Nothing from the document reaches the renderer without being sanitised.
-    renderer.render(Parser::new_ext(&markdown, syntax).map(sanitize::event), &mut out)?;
+    renderer.render(Parser::new_ext(markdown, syntax).map(sanitize::event), &mut out)?;
     out.finish()
+}
+
+/// The document without the YAML (`---`) or TOML (`+++`) metadata it may open with.
+///
+/// The parser would take such a block anywhere after a blank line, where it is more likely to be text
+/// between two rules, so it is only asked about the very start.
+fn without_front_matter(markdown: &str) -> &str {
+    use pulldown_cmark::Options as Syntax;
+    let markdown = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
+    if !(markdown.starts_with("---") || markdown.starts_with("+++")) {
+        return markdown;
+    }
+    let syntax = Syntax::ENABLE_YAML_STYLE_METADATA_BLOCKS | Syntax::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS;
+    match Parser::new_ext(markdown, syntax).into_offset_iter().next() {
+        Some((Event::Start(Tag::MetadataBlock(_)), block)) => &markdown[block.end..],
+        _ => markdown,
+    }
 }
 
 /// A block that other blocks can be inside.
@@ -1085,6 +1103,30 @@ mod tests {
             assert!(!light.contains(code), "{code}: {light:?}");
         }
         assert!(highlight_colours(&light).is_disjoint(&highlight_colours(&dark)));
+    }
+
+    #[test]
+    fn front_matter_at_the_start_is_hidden() {
+        for matter in [
+            "---\ntitle: x\ntags: [a]\n---\n",
+            "---\ntitle: x\n...\n",
+            "+++\ntitle = \"x\"\n+++\n",
+            "\u{feff}---\r\ntitle: x\r\n---\r\n",
+        ] {
+            assert_eq!(plain(&format!("{matter}\n# Body\n")), "# BODY\n══════\n", "{matter:?}");
+        }
+        assert_eq!(plain("---\ntitle: x\n---\n"), "");
+    }
+
+    #[test]
+    fn only_front_matter_is_hidden() {
+        // A rule, then text.
+        assert_eq!(lines("---\n\ntext\n\n---\n").len(), 3);
+        // Never closed.
+        assert_eq!(lines("---\ntitle: x")[1], "title: x");
+        // Between two rules further down.
+        let out = plain("intro\n\n---\nkept\n---\n\n+++\nalso\n+++\n");
+        assert!(out.contains("kept") && out.contains("also"), "{out:?}");
     }
 
     #[test]
