@@ -78,6 +78,7 @@ Printed text is wrapped to the terminal's width, or to 80 columns if there is no
 | `--theme=dark\|light` | Match your terminal's background. Default `dark`. The `MDVIEW_THEME` environment variable sets it too; the flag wins. |
 | `--pager` | Use the pager even for a document that fits on the screen. |
 | `-P`, `--no-pager` | Never use the pager: print and exit. |
+| `--mouse` | Let the wheel scroll the pager; see [Mouse](#mouse). |
 | `-h`, `--help` / `-V`, `--version` | Print help or the version. |
 
 A value can also be given as the next argument (`--color never`). An unknown option or value is an error (exit
@@ -98,13 +99,26 @@ An unrecognised terminal without OSC 8 support would show only the words; `--lin
 
 ### Pager keys
 
+`h` shows these in the pager, and `mdview --help` lists them.
+
 | Key | Action |
 |-----|--------|
 | `j` / `k`, `↓` / `↑` | Scroll one line |
-| `PgDn` / `PgUp` | Scroll one screen |
-| `Home` / `End` | Jump to the start or end |
+| `Space` / `f` / `PgDn` / `Ctrl-F` | Down one screen |
+| `b` / `PgUp` / `Ctrl-B` | Up one screen |
+| `d` / `u`, `Ctrl-D` / `Ctrl-U` | Down / up half a screen |
+| `g` / `G`, `Home` / `End` | Jump to the start or end |
+| `:n` / `:p` | Next / previous file |
+| `h`, `F1` | Help (`q` or `Esc` closes it) |
 | `q`, `Ctrl-C` | Quit |
-| `;` | Open the command line; `q` or `quit` then `Enter` quits, `Esc` cancels |
+| `:` or `;` | Open the command line: `n`, `p`, `q` (or `quit`), then `Enter`; `Esc` cancels |
+
+### Mouse
+
+The wheel scrolls the pager if you start it with `--mouse`. It is off by default because capturing the mouse takes it
+away from the terminal: selecting text and clicking links then usually need `Shift` held (`Option` in macOS
+Terminal.app and iTerm2). Many terminals turn the wheel into arrow keys in full-screen programs anyway, so it may
+scroll without the option.
 
 ## Features
 

@@ -17,9 +17,9 @@ Usage: mdview [OPTIONS] [FILE...]
 
 With no FILE, or for a FILE of -, reads standard input. -- ends the options.
 
-In a terminal it opens a pager: j/k, arrows, PgUp/PgDn, Home/End scroll; q quits.
-A single document short enough for the screen is printed instead, as it is when
-standard output is not a terminal.
+In a terminal it opens a pager: h shows its keys, q quits. A single document
+short enough for the screen is printed instead, as it is when standard output is
+not a terminal.
 
 Options:
       --color=WHEN  auto (default), always or never. auto colours only a terminal,
@@ -31,6 +31,8 @@ Options:
                     MDVIEW_THEME sets it too
       --pager       Open the pager even for a document that fits on the screen
   -P, --no-pager    Never open the pager
+      --mouse       Scroll the pager with the mouse wheel. Selecting text and
+                    clicking links then usually need Shift (Option on a Mac)
   -h, --help        Print this help
   -V, --version     Print the version
 ";
@@ -72,6 +74,8 @@ pub(crate) struct Args {
     links: When,
     theme: Option<Theme>,
     pub(crate) paging: Paging,
+    /// Capture the mouse in the pager.
+    pub(crate) mouse: bool,
     files: Vec<OsString>,
 }
 
@@ -188,6 +192,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
         match flag {
             "--pager" if inline.is_none() => parsed.paging = Paging::Always,
             "-P" | "--no-pager" if inline.is_none() => parsed.paging = Paging::Never,
+            "--mouse" if inline.is_none() => parsed.mouse = true,
             "-h" | "--help" if inline.is_none() => return Ok(Command::Help),
             "-V" | "--version" if inline.is_none() => return Ok(Command::Version),
             "--color" => parsed.color = When::parse(flag, &value()?)?,
@@ -321,6 +326,8 @@ mod tests {
         // The last one wins.
         assert_eq!(view(&["-P", "--pager"]).paging, Paging::Always);
         assert!(command(&["--pager=yes"]).is_err());
+        assert!(!view(&[]).mouse);
+        assert!(view(&["--mouse"]).mouse);
     }
 
     #[test]

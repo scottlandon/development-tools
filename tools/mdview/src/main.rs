@@ -26,7 +26,7 @@ fn main() -> ExitCode {
                 Err(message) => usage_error(&message),
             };
         }
-        Ok(Command::Help) => io::stdout().write_all(USAGE.as_bytes()),
+        Ok(Command::Help) => write!(io::stdout(), "{USAGE}\nKeys in the pager:\n{}", pager::KEYS),
         Ok(Command::Version) => writeln!(io::stdout(), "mdview {}", env!("CARGO_PKG_VERSION")),
         Err(message) => return usage_error(&message),
     };
@@ -71,15 +71,12 @@ fn view(args: &Args, options: render::Options) -> ExitCode {
     }
     // The pager hides what was just printed, so it repeats the first complaint.
     let notice = failures.into_iter().next();
-    exit_code(
-        show(args.paging, documents, inputs.len() > 1, notice, options),
-        all_read,
-    )
+    exit_code(show(args, documents, inputs.len() > 1, notice, options), all_read)
 }
 
 /// Shows the documents, laid out for the terminal's width rather than the one in `options`.
 fn show(
-    paging: Paging,
+    args: &Args,
     documents: Vec<Document>,
     several: bool,
     notice: Option<String>,
@@ -95,6 +92,7 @@ fn show(
         ..options
     };
 
+    let paging = args.paging;
     // Like `less -F`: what can be seen at once needs no pager.
     let short = || -> io::Result<bool> {
         let [document] = documents.as_slice() else {
@@ -110,7 +108,7 @@ fn show(
     }
 
     let layout = move |markdown: &str, width| render::render_lines(markdown, &render::Options { width, ..options });
-    let mut pager = Pager::new(term_width, term_height, documents, layout)?;
+    let mut pager = Pager::new(term_width, term_height, documents, layout)?.with_mouse(args.mouse);
     if let Some(notice) = notice {
         pager.notify(notice);
     }

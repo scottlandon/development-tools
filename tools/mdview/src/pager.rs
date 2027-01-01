@@ -4,37 +4,101 @@ use crate::render::Rendered;
 use crate::source::Document;
 use crate::wrap::{truncate, visible_width};
 use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    MouseEventKind,
+};
 use crossterm::style::{Attribute, SetAttribute};
 use crossterm::terminal::{
     self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use crossterm::{execute, queue};
+use std::borrow::Cow;
 use std::io::{self, Write};
 use std::ops::ControlFlow;
 
+/// The keys, for the help screen and `--help`.
+pub(crate) const KEYS: &str = "\
+  j k, Down Up          one line down, up
+  Space f, b            a screen down, up (PgDn PgUp, Ctrl-F Ctrl-B)
+  d u, Ctrl-D Ctrl-U    half a screen down, up
+  g G, Home End         the top, the bottom
+  :n :p                 the next, previous file (; works as :)
+  h, F1                 this help
+  q, :q, Ctrl-C         quit
+";
+
+/// How far one notch of the mouse wheel scrolls.
+const WHEEL_LINES: isize = 3;
+
 /// Raw mode for as long as this lives. Dropping it puts the terminal back, whether the pager
 /// returned normally, failed or panicked.
-struct TerminalGuard;
+struct TerminalGuard {
+    /// Whether the mouse may have been captured.
+    mouse: bool,
+}
 
 impl TerminalGuard {
-    fn enable() -> io::Result<Self> {
+    fn enable(mouse: bool) -> io::Result<Self> {
         enable_raw_mode()?;
-        Ok(TerminalGuard)
+        Ok(TerminalGuard { mouse })
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         // Nothing useful to do if restoring fails: we are already on the way out.
+        if self.mouse {
+            let _ = execute!(io::stdout(), DisableMouseCapture);
+        }
         let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
         let _ = disable_raw_mode();
     }
 }
 
+#[derive(Clone, Copy)]
 enum Mode {
     Normal,
     Command,
+    /// The help screen, scrolled down this far.
+    Help(usize),
+}
+
+/// A way of moving up or down, in the document or anything else that scrolls.
+#[derive(Clone, Copy)]
+enum Motion {
+    Top,
+    Bottom,
+    By(isize),
+}
+
+impl Motion {
+    /// What the key does on a screen that shows `rows` lines. `ctrl` is for a letter typed with it.
+    fn of(code: KeyCode, ctrl: bool, rows: usize) -> Option<Self> {
+        let page = isize::try_from(rows).unwrap_or(isize::MAX).max(1);
+        let half = (page / 2).max(1);
+        Some(match (code, ctrl) {
+            (KeyCode::Up, _) | (KeyCode::Char('k'), false) => Motion::By(-1),
+            (KeyCode::Down, _) | (KeyCode::Char('j'), false) => Motion::By(1),
+            (KeyCode::PageUp | KeyCode::Char('b'), _) => Motion::By(-page),
+            (KeyCode::PageDown | KeyCode::Char('f'), _) | (KeyCode::Char(' '), false) => Motion::By(page),
+            (KeyCode::Char('u'), _) => Motion::By(-half),
+            (KeyCode::Char('d'), _) => Motion::By(half),
+            (KeyCode::Home, _) | (KeyCode::Char('g'), false) => Motion::Top,
+            (KeyCode::End, _) | (KeyCode::Char('G'), false) => Motion::Bottom,
+            _ => return None,
+        })
+    }
+
+    /// Where `position` ends up, going no further than `last`.
+    fn from(self, position: usize, last: usize) -> usize {
+        match self {
+            Motion::Top => 0,
+            Motion::Bottom => last,
+            // `min` too: after the terminal grows, the old position can be past the new end.
+            Motion::By(n) => position.saturating_add_signed(n).min(last),
+        }
+    }
 }
 
 /// Whether printing `lines` would leave all of them on a screen of this size, with a row to spare
@@ -87,6 +151,8 @@ pub(crate) struct Pager {
     cmd_buf: String,
     /// Shown in the status bar until the next key press.
     message: Option<String>,
+    /// Whether to take over the mouse, for its wheel.
+    mouse: bool,
 }
 
 impl Pager {
@@ -112,7 +178,15 @@ impl Pager {
             mode: Mode::Normal,
             cmd_buf: String::new(),
             message: None,
+            mouse: false,
         })
+    }
+
+    /// Scrolls with the mouse wheel. The terminal then passes the mouse on instead of selecting
+    /// text with it, so this is only done when asked for.
+    pub(crate) fn with_mouse(mut self, mouse: bool) -> Self {
+        self.mouse = mouse;
+        self
     }
 
     /// Puts `message` in the status bar until a key is pressed.
@@ -122,9 +196,12 @@ impl Pager {
 
     pub(crate) fn run(mut self) -> io::Result<()> {
         // Raw mode and key events go through /dev/tty when stdin is a pipe; crossterm handles that.
-        let _restore = TerminalGuard::enable()?;
+        let _restore = TerminalGuard::enable(self.mouse)?;
         let mut out = io::stdout();
         execute!(out, EnterAlternateScreen, Hide)?;
+        if self.mouse {
+            execute!(out, EnableMouseCapture)?;
+        }
         self.event_loop(&mut out)
     }
 
@@ -137,12 +214,15 @@ impl Pager {
 
             self.draw(out)?;
 
-            // Anything that isn't a key press (a resize, say) just redraws.
-            if let TermEvent::Key(key) = event::read()?
-                && key.kind != KeyEventKind::Release
-                && self.handle_key(key).is_break()
-            {
-                return Ok(());
+            // Anything else (a resize, say) just redraws.
+            match event::read()? {
+                TermEvent::Key(key) if key.kind != KeyEventKind::Release => {
+                    if self.handle_key(key).is_break() {
+                        return Ok(());
+                    }
+                }
+                TermEvent::Mouse(mouse) => self.handle_mouse(mouse.kind),
+                _ => {}
             }
         }
     }
@@ -211,52 +291,73 @@ impl Pager {
 
     /// Applies one key press; `Break` means quit.
     fn handle_key(&mut self, key: KeyEvent) -> ControlFlow<()> {
-        let code = if key.modifiers.contains(KeyModifiers::CONTROL) {
-            match key.code {
-                KeyCode::Char('c') => return ControlFlow::Break(()),
-                // What a terminal sends as ^H and ^J.
-                KeyCode::Char('h') => KeyCode::Backspace,
-                KeyCode::Char('j') => KeyCode::Enter,
-                _ => return ControlFlow::Continue(()),
-            }
-        } else {
-            key.code
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let code = match key.code {
+            KeyCode::Char('c') if control => return ControlFlow::Break(()),
+            // What a terminal sends as ^H and ^J.
+            KeyCode::Char('h') if control => KeyCode::Backspace,
+            KeyCode::Char('j') if control => KeyCode::Enter,
+            code => code,
         };
+        let ctrl = control && matches!(code, KeyCode::Char(_));
+        let motion = Motion::of(code, ctrl, self.content_rows());
         self.message = None;
 
         match self.mode {
-            Mode::Normal => self.normal_key(code),
-            Mode::Command => self.command_key(code),
+            Mode::Command => return self.command_key(code, ctrl, motion),
+            Mode::Help(top) => self.help_key(code, motion, top),
+            Mode::Normal => {
+                if let Some(motion) = motion {
+                    self.move_by(motion);
+                } else if !ctrl {
+                    return self.normal_key(code);
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn handle_mouse(&mut self, kind: MouseEventKind) {
+        let motion = match kind {
+            MouseEventKind::ScrollUp => Motion::By(-WHEEL_LINES),
+            MouseEventKind::ScrollDown => Motion::By(WHEEL_LINES),
+            _ => return,
+        };
+        match self.mode {
+            Mode::Help(top) => self.mode = Mode::Help(motion.from(top, self.last_help_row())),
+            Mode::Normal | Mode::Command => self.move_by(motion),
         }
     }
 
-    /// The keys that move through the document whatever is being done.
-    fn movement_key(&mut self, code: KeyCode) {
-        match code {
-            KeyCode::Up => self.scroll_up(1),
-            KeyCode::Down => self.scroll_down(1),
-            KeyCode::PageUp => self.scroll_up(self.content_rows()),
-            KeyCode::PageDown => self.scroll_down(self.content_rows()),
-            KeyCode::Home => self.scroll = 0,
-            KeyCode::End => self.scroll = self.max_scroll(),
-            _ => {}
-        }
+    fn move_by(&mut self, motion: Motion) {
+        self.scroll = motion.from(self.scroll, self.max_scroll());
     }
 
     fn normal_key(&mut self, code: KeyCode) -> ControlFlow<()> {
         match code {
             KeyCode::Char(';' | ':') => self.mode = Mode::Command,
             KeyCode::Char('q') => return ControlFlow::Break(()),
-            KeyCode::Char('j') => self.scroll_down(1),
-            KeyCode::Char('k') => self.scroll_up(1),
-            _ => self.movement_key(code),
+            KeyCode::Char('h') | KeyCode::F(1) => self.mode = Mode::Help(0),
+            _ => {}
         }
         ControlFlow::Continue(())
     }
 
-    fn command_key(&mut self, code: KeyCode) -> ControlFlow<()> {
+    fn help_key(&mut self, code: KeyCode, motion: Option<Motion>, top: usize) {
+        if let Some(motion) = motion {
+            self.mode = Mode::Help(motion.from(top, self.last_help_row()));
+        } else if matches!(code, KeyCode::Esc | KeyCode::Char('q' | 'h') | KeyCode::F(1)) {
+            self.mode = Mode::Normal;
+        }
+    }
+
+    fn last_help_row(&self) -> usize {
+        help_lines().len().saturating_sub(self.content_rows())
+    }
+
+    fn command_key(&mut self, code: KeyCode, ctrl: bool, motion: Option<Motion>) -> ControlFlow<()> {
         match code {
-            KeyCode::Char(c) => self.cmd_buf.push(c),
+            KeyCode::Char(c) if !ctrl => self.cmd_buf.push(c),
             KeyCode::Backspace => {
                 self.cmd_buf.pop();
             }
@@ -270,7 +371,11 @@ impl Pager {
                 self.mode = Mode::Normal;
                 self.cmd_buf.clear();
             }
-            _ => self.movement_key(code),
+            _ => {
+                if let Some(motion) = motion {
+                    self.move_by(motion);
+                }
+            }
         }
         ControlFlow::Continue(())
     }
@@ -299,22 +404,17 @@ impl Pager {
         self.view.lines.len().saturating_sub(self.content_rows())
     }
 
-    fn scroll_up(&mut self, rows: usize) {
-        // `min` too: after the terminal grows, the old position can be past the new end.
-        self.scroll = self.scroll.saturating_sub(rows).min(self.max_scroll());
-    }
-
-    fn scroll_down(&mut self, rows: usize) {
-        self.scroll = self.scroll.saturating_add(rows).min(self.max_scroll());
-    }
-
     fn draw(&self, out: &mut impl Write) -> io::Result<()> {
         // Nothing may pass the right edge: the terminal would wrap it over the next row, or, on
         // the last row, scroll the screen. Only code and the status bar can be that long.
         let width = usize::from(self.term_width);
+        let (lines, top) = match self.mode {
+            Mode::Help(top) => (Cow::Owned(help_lines()), top),
+            Mode::Normal | Mode::Command => (Cow::Borrowed(&self.view.lines), self.scroll),
+        };
         for row in 0..self.bar_row() {
             queue!(out, MoveTo(0, row), Clear(ClearType::CurrentLine))?;
-            if let Some(line) = self.view.lines.get(self.scroll + usize::from(row)) {
+            if let Some(line) = lines.get(top + usize::from(row)) {
                 write!(out, "\x1b[0m{}", truncate(line, width))?;
             }
         }
@@ -328,8 +428,10 @@ impl Pager {
 
     /// What the status bar says.
     fn status(&self) -> String {
-        if let Mode::Command = self.mode {
-            return format!(":{}", self.cmd_buf);
+        match self.mode {
+            Mode::Command => return format!(":{}", self.cmd_buf),
+            Mode::Help(_) => return " help  q or Esc to close".to_string(),
+            Mode::Normal => {}
         }
         if let Some(message) = &self.message {
             return format!(" {message}");
@@ -337,10 +439,7 @@ impl Pager {
         let total = self.view.lines.len();
         let end = (self.scroll + self.content_rows()).min(total);
         let pct = (end * 100).checked_div(total).unwrap_or(100);
-        format!(
-            " mdview  {}{end}/{total}  {pct}%  ; to enter command",
-            self.file_label()
-        )
+        format!(" mdview  {}{end}/{total}  {pct}%  h for help", self.file_label())
     }
 
     /// The name of the file on screen, and which one it is if there are several.
@@ -356,6 +455,14 @@ impl Pager {
             String::new()
         }
     }
+}
+
+fn help_lines() -> Vec<String> {
+    ["Keys", ""]
+        .into_iter()
+        .chain(KEYS.lines())
+        .map(str::to_owned)
+        .collect()
 }
 
 #[cfg(test)]
@@ -450,6 +557,86 @@ mod tests {
     }
 
     #[test]
+    fn pages_half_pages_and_the_ends() {
+        let mut p = showing(11, vec![piped(&numbered("line", 100))]);
+        for (key, ctrled, scroll) in [
+            (' ', false, 10),
+            ('f', false, 20),
+            ('f', true, 30),
+            ('b', false, 20),
+            ('b', true, 10),
+            ('d', false, 15),
+            ('d', true, 20),
+            ('u', false, 15),
+            ('u', true, 10),
+            ('G', false, 90),
+            ('d', false, 90),
+            ('g', false, 0),
+            ('u', false, 0),
+        ] {
+            let press = if ctrled {
+                ctrl(&mut p, key)
+            } else {
+                press(&mut p, KeyCode::Char(key))
+            };
+            assert!(press.is_continue());
+            assert_eq!(p.scroll, scroll, "after {key:?}, control {ctrled}");
+        }
+        // Other letters with control are not the plain ones.
+        for key in ['j', 'g', 'q', 'n'] {
+            let _ = ctrl(&mut p, key);
+            assert_eq!((p.scroll, p.message.is_some()), (0, false), "{key}");
+        }
+    }
+
+    #[test]
+    fn half_a_screen_of_one_row_still_moves() {
+        let mut p = showing(2, vec![piped("a\nb\nc")]);
+        let _ = press(&mut p, KeyCode::Char('d'));
+        assert_eq!(p.scroll, 1);
+    }
+
+    #[test]
+    fn help_is_shown_scrolled_and_closed() {
+        for open in [KeyCode::Char('h'), KeyCode::F(1)] {
+            for close in [KeyCode::Char('q'), KeyCode::Char('h'), KeyCode::Esc, KeyCode::F(1)] {
+                let mut p = pager();
+                let _ = press(&mut p, KeyCode::Down);
+                let _ = press(&mut p, open);
+                assert!(screen(&p).contains("Keys") && screen(&p).contains("q or Esc to close"));
+                assert!(press(&mut p, KeyCode::Char('x')).is_continue());
+                assert!(press(&mut p, close).is_continue(), "{close:?} quit the pager");
+                assert!(screen(&p).contains("line1") && !screen(&p).contains("Keys"));
+                assert_eq!(p.scroll, 1);
+            }
+        }
+        let mut p = pager();
+        let _ = press(&mut p, KeyCode::Char('h'));
+        assert!(!screen(&p).contains("quit"));
+        let _ = press(&mut p, KeyCode::Char('G'));
+        assert!(screen(&p).contains("quit") && !screen(&p).contains("Keys"));
+        assert_eq!(p.scroll, 0, "the document moved");
+        assert!(ctrl(&mut p, 'c').is_break());
+    }
+
+    #[test]
+    fn the_wheel_scrolls_what_is_on_screen() {
+        let mut p = pager();
+        p.handle_mouse(MouseEventKind::ScrollDown);
+        assert_eq!(p.scroll, 3);
+        p.handle_mouse(MouseEventKind::ScrollDown);
+        p.handle_mouse(MouseEventKind::ScrollDown);
+        assert_eq!(p.scroll, 6);
+        p.handle_mouse(MouseEventKind::ScrollUp);
+        p.handle_mouse(MouseEventKind::Moved);
+        assert_eq!(p.scroll, 3);
+        let _ = press(&mut p, KeyCode::Char('h'));
+        p.handle_mouse(MouseEventKind::ScrollDown);
+        assert!(!screen(&p).contains("Keys"));
+        assert_eq!(p.scroll, 3);
+    }
+
+    #[test]
     fn scrolling_up_after_the_terminal_grew_lands_inside_the_document() {
         let mut p = pager();
         let _ = press(&mut p, KeyCode::End);
@@ -486,7 +673,7 @@ mod tests {
         let _ = ctrl(&mut p, 'h');
         assert!(screen(&p).contains(":q\x1b"));
         let _ = press(&mut p, KeyCode::Esc);
-        assert!(screen(&p).contains("; to enter command"));
+        assert!(screen(&p).contains("h for help"));
         assert_eq!(p.scroll, 0);
         type_in(&mut p, ";");
         assert!(ctrl(&mut p, 'j').is_continue(), "an empty command does nothing");
