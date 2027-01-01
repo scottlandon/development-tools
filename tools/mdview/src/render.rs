@@ -1,5 +1,6 @@
 //! Markdown to styled terminal text.
 
+use crate::sanitize;
 use crate::wrap::Wrapper;
 use crossterm::execute;
 use crossterm::style::{Attribute, Color, ResetColor, SetAttribute, SetForegroundColor};
@@ -22,8 +23,11 @@ static HIGHLIGHT: LazyLock<(SyntaxSet, ThemeSet)> =
 pub(crate) fn render(markdown: &str, width: usize, out: &mut impl Write) -> io::Result<()> {
     let opts =
         Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    // CR and CR LF end lines too; left in, they would be spelled out as `^M`.
+    let markdown = markdown.replace("\r\n", "\n").replace('\r', "\n");
     let mut out = Wrapper::new(out, width)?;
-    Renderer::new().render(Parser::new_ext(markdown, opts), &mut out)?;
+    // Nothing from the document reaches the renderer without being sanitised.
+    Renderer::new().render(Parser::new_ext(&markdown, opts).map(sanitize::event), &mut out)?;
     out.finish()
 }
 
@@ -724,6 +728,48 @@ ls
 
 <div class=\"note\">some raw html that is long</div>
 ";
+
+    /// An OSC title change, a screen clear, a C1 CSI and a DEL, raw and as entities.
+    const EVIL: &str = "\x1b]0;evil\x07\x1b[2J\u{9b}31m\x7f&#27;&#x9b;";
+
+    /// `EVIL` in every place a document can put text.
+    fn hostile() -> String {
+        format!(
+            "# head {EVIL}\n\n## `h {EVIL}`\n\ntext {EVIL} **bold {EVIL}** `code {EVIL}`\n\n\
+             ```rust {EVIL}\nlet s = \"{EVIL}\"; // {EVIL}\n```\n\n```\n{EVIL}\n```\n\n    indented {EVIL}\n\n\
+             [link {EVIL}](<http://x/{EVIL}> \"title {EVIL}\") [l](http://x/&#27;&#7;&#10; '&#27;')\n\n\
+             ![alt {EVIL}](<p/{EVIL}.png> \"title {EVIL}\") ![](q&#27;.png)\n\n<http://auto/{EVIL}>\n\n\
+             <div title=\"{EVIL}\">\n{EVIL}\n</div>\n\ninline <b {EVIL}>html</b>\n\n\
+             | h {EVIL} | `{EVIL}` |\n|---|---|\n| c {EVIL} | [c](http://x/{EVIL}) |\n\n\
+             > quote {EVIL}\n\n- item {EVIL}\n\nnote[^{EVIL}]\n\n[^{EVIL}]: definition {EVIL}\n\n\
+             ---\n\ncrlf\r\nlone\rreturn&#13;\n"
+        )
+    }
+
+    /// The control characters left in `out` once mdview's own styling is taken away.
+    fn stray_controls(out: &str) -> Vec<char> {
+        strip(out).chars().filter(|&c| c.is_control() && c != '\n').collect()
+    }
+
+    #[test]
+    fn the_document_cannot_send_anything_to_the_terminal() {
+        for width in [NARROW, 200] {
+            let out = ansi_at(&hostile(), width);
+            assert_eq!(stray_controls(&out), Vec::<char>::new(), "{out:?}");
+            // `strip` removes anything shaped like SGR, so check none of the document's own got through.
+            for sequence in ["\x1b]0", "\x1b[2J", "\x1b]8;;http://x/&", "\x1b[31m", "\x1b\x1b"] {
+                assert!(!out.contains(sequence), "{sequence:?} in {out:?}");
+            }
+        }
+        // Still there to be seen.
+        let out = plain("a\x1b[2Jb &#27; &#x9b;");
+        assert!(out.contains("a^[[2Jb ^[ <9B>"), "{out:?}");
+    }
+
+    #[test]
+    fn carriage_returns_end_lines_instead_of_being_shown() {
+        assert_eq!(lines("```\r\na\r\nb\rc\r\n```\r\n")[1..4], ["  a", "  b", "  c"]);
+    }
 
     #[test]
     fn no_line_is_wider_than_the_width() {

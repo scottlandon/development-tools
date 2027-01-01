@@ -2,6 +2,7 @@
 
 mod pager;
 mod render;
+mod sanitize;
 mod wrap;
 
 use crossterm::terminal;
