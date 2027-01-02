@@ -12,7 +12,9 @@ repository.workspace = true
 [dependencies]
 # use-dev-tty: read keys from /dev/tty with select(2). The default mio/kqueue reader cannot watch
 # a tty on macOS, which is what the pager has to do when the markdown arrives on stdin.
-crossterm = { version = "0.29.0", features = ["use-dev-tty"] }
+# Without the defaults: bracketed paste and the derived `is_*` helpers aren't used, and the latter
+# cost five crates at build time.
+crossterm = { version = "0.29.0", default-features = false, features = ["events", "use-dev-tty"] }
 # Without the defaults, which are its HTML writer and the option parsing for its own program.
 pulldown-cmark = { version = "0.13", default-features = false }
 # Ctrl-Z (stopping the whole process group) and asking the terminal its background colour for
