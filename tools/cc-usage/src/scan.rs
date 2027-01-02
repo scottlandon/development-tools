@@ -8,13 +8,14 @@
 //! only parses what was appended. Everything lives in memory; nothing is written anywhere.
 
 use crate::cast;
+use crate::text;
 use memchr::memmem;
-use rayon::prelude::*;
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
 use crate::timeutil::parse_iso;
@@ -147,16 +148,18 @@ pub fn parse_chunk(buf: &[u8], entry: &mut FileEntry) -> usize {
         if let Some(cc) = usage.cache_creation {
             let e5 = cc.ephemeral_5m_input_tokens.unwrap_or(0);
             let e1 = cc.ephemeral_1h_input_tokens.unwrap_or(0);
-            if e5 + e1 > 0 {
+            if e5 > 0 || e1 > 0 {
                 (cw5, cw1) = (e5, e1);
             }
         }
-        if i + o + cr + cw5 + cw1 == 0 {
+        if [i, o, cr, cw5, cw1] == [0; 5] {
             continue;
         }
         if entry.label.is_none() {
             entry.label = l.cwd.as_deref().and_then(label);
         }
+        // The name is shown as it is kept, so it is kept fit to show.
+        let model = text::shown(&model);
         let midx = cast::to_u32(if let Some(p) = entry.models.iter().position(|m| m == model.as_ref()) {
             p
         } else {
@@ -252,7 +255,7 @@ fn label_in(cwd: &str, home: &Path) -> Option<String> {
     if p == home {
         return Some("~".into());
     }
-    p.file_name().map(|n| n.to_string_lossy().into_owned())
+    p.file_name().map(text::shown_os)
 }
 
 /// Where Claude Code keeps transcripts (`$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`),
@@ -266,6 +269,70 @@ pub fn default_roots() -> Vec<PathBuf> {
     .into_iter()
     .filter(|p| p.is_dir())
     .collect()
+}
+
+/// Re-read `path` if it is new or its size or modification time changed: the whole file, or only
+/// what was appended after the saved offset.
+fn read_update(known: &BTreeMap<String, FileEntry>, root: &Path, path: &Path) -> Option<(String, FileEntry)> {
+    let key = path.to_string_lossy().into_owned();
+    let md = std::fs::metadata(path).ok()?;
+    let (size, mt) = (md.len(), mtime_ns(&md));
+    let prev = known.get(&key);
+    if let Some(p) = prev
+        && p.size == size
+        && p.mtime_ns == mt
+    {
+        return None;
+    }
+    let mut entry = match prev {
+        Some(p) if size >= p.offset => p.clone(),
+        _ => {
+            let (project, session) = identify(root, path);
+            FileEntry {
+                project,
+                session,
+                ..Default::default()
+            }
+        }
+    };
+    let mut f = std::fs::File::open(path).ok()?;
+    f.seek(SeekFrom::Start(entry.offset)).ok()?;
+    let mut buf = Vec::with_capacity(usize::try_from(size - entry.offset.min(size)).unwrap_or(0));
+    f.read_to_end(&mut buf).ok()?;
+    let used = parse_chunk(&buf, &mut entry);
+    entry.offset += used as u64;
+    entry.size = size;
+    entry.mtime_ns = mt;
+    dedupe(&mut entry.recs);
+    Some((key, entry))
+}
+
+/// `f` over every item, on all cores, keeping what it returns (in no particular order). The
+/// threads take the next item from a shared counter, so one huge file doesn't hold up the rest.
+fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Option<R> + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(items.len());
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut out = Vec::new();
+        while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+            out.extend(f(item));
+        }
+        out
+    };
+    if threads <= 1 {
+        return work();
+    }
+    std::thread::scope(|scope| {
+        let others: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
+        let mut out = work();
+        for t in others {
+            // A panic in a worker thread is a bug; pass it on rather than drop that thread's files.
+            out.extend(t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+        }
+        out
+    })
 }
 
 pub struct Scanner {
@@ -291,42 +358,7 @@ impl Scanner {
         }
 
         let known = &self.files;
-        let updates: Vec<(String, FileEntry)> = found
-            .par_iter()
-            .filter_map(|(root, path)| {
-                let key = path.to_string_lossy().into_owned();
-                let md = std::fs::metadata(path).ok()?;
-                let (size, mt) = (md.len(), mtime_ns(&md));
-                let prev = known.get(&key);
-                if let Some(p) = prev
-                    && p.size == size
-                    && p.mtime_ns == mt
-                {
-                    return None;
-                }
-                let mut entry = match prev {
-                    Some(p) if size >= p.offset => p.clone(),
-                    _ => {
-                        let (project, session) = identify(root, path);
-                        FileEntry {
-                            project,
-                            session,
-                            ..Default::default()
-                        }
-                    }
-                };
-                let mut f = std::fs::File::open(path).ok()?;
-                f.seek(SeekFrom::Start(entry.offset)).ok()?;
-                let mut buf = Vec::with_capacity(usize::try_from(size - entry.offset.min(size)).unwrap_or(0));
-                f.read_to_end(&mut buf).ok()?;
-                let used = parse_chunk(&buf, &mut entry);
-                entry.offset += used as u64;
-                entry.size = size;
-                entry.mtime_ns = mt;
-                dedupe(&mut entry.recs);
-                Some((key, entry))
-            })
-            .collect();
+        let updates = in_parallel(&found, |(root, path)| read_update(known, root, path));
 
         let live: HashSet<String> = found.iter().map(|(_, p)| p.to_string_lossy().into_owned()).collect();
         let changed = !updates.is_empty();
@@ -341,6 +373,27 @@ impl Scanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_parallel_visits_every_item_once() {
+        for n in [0usize, 1, 2, 3, 1000] {
+            let items: Vec<usize> = (0..n).collect();
+            let mut kept = in_parallel(&items, |&i| (i % 3 != 0).then_some(i * 2));
+            kept.sort_unstable();
+            let expected: Vec<usize> = (0..n).filter(|i| i % 3 != 0).map(|i| i * 2).collect();
+            assert_eq!(kept, expected, "{n} items");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "boom")]
+    fn in_parallel_passes_a_panic_on() {
+        let items: Vec<usize> = (0..64).collect();
+        in_parallel(&items, |&i| {
+            assert!(i != 63, "boom");
+            Some(i)
+        });
+    }
 
     fn line(id: &str, rid: &str, out: u64, ts: &str) -> String {
         format!(
@@ -388,6 +441,29 @@ mod tests {
         let mut e = FileEntry::default();
         parse_chunk(format!("{l}\n").as_bytes(), &mut e);
         assert_eq!((e.recs[0].cw5, e.recs[0].cw1, e.recs[0].cr), (30, 0, 0));
+    }
+
+    /// A transcript is only as trustworthy as whatever wrote to the directory it is in.
+    #[test]
+    fn names_from_a_transcript_are_kept_fit_to_show() {
+        let l = r#"{"timestamp":"2026-11-05T10:00:00Z","cwd":"/tmp/pro\u001b]0;t\u0007j","message":{"id":"a","model":"claude-x\u001b[31m\u009b2J\u007f","usage":{"input_tokens":1,"output_tokens":2}}}"#;
+        let mut e = FileEntry::default();
+        parse_chunk(format!("{l}\n{}\n", l.replace("\"a\"", "\"b\"")).as_bytes(), &mut e);
+        assert_eq!(e.models, ["claude-x^[[31m<9B>2J^?"], "spelled out, and still one model");
+        assert_eq!(e.recs.iter().map(|r| r.model).collect::<Vec<_>>(), [0, 0]);
+        assert_eq!(e.label.as_deref(), Some("pro^[]0;t^Gj"));
+    }
+
+    /// Counts are whatever the file says; adding them up must not be what fails.
+    #[test]
+    fn counts_too_large_to_add_are_still_counted() {
+        let l = r#"{"timestamp":"2026-11-05T10:00:00Z","message":{"id":"a","model":"claude-opus-5-5","usage":{"input_tokens":18446744073709551615,"output_tokens":1,"cache_creation_input_tokens":7,"cache_creation":{"ephemeral_5m_input_tokens":18446744073709551615,"ephemeral_1h_input_tokens":1}}}}"#;
+        let mut e = FileEntry::default();
+        parse_chunk(format!("{l}\n").as_bytes(), &mut e);
+        let [r] = e.recs.as_slice() else {
+            panic!("one record, not {}", e.recs.len());
+        };
+        assert_eq!((r.i, r.o, r.cw5, r.cw1), (u32::MAX, 1, u32::MAX, 1));
     }
 
     #[test]

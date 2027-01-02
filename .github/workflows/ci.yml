@@ -48,7 +48,11 @@ jobs:
         id: msrv
         run: echo "version=$(sed -n 's/^rust-version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_OUTPUT"
       - name: Install that toolchain
-        run: rustup toolchain install "${{ steps.msrv.outputs.version }}" --profile minimal
+        # Through the environment and not pasted into the script, where what Cargo.toml says
+        # would be run as shell.
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}
+        run: rustup toolchain install "$MSRV" --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: cargo check on the minimum version
         # RUSTUP_TOOLCHAIN beats rust-toolchain.toml.

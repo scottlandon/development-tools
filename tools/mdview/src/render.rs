@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
@@ -20,6 +21,25 @@ use unicode_width::UnicodeWidthStr;
 /// kept, because the pager renders again whenever the terminal changes width.
 static HIGHLIGHT: LazyLock<(SyntaxSet, ThemeSet)> =
     LazyLock::new(|| (SyntaxSet::load_defaults_newlines(), ThemeSet::load_defaults()));
+
+/// The longest line of code, in bytes, that is highlighted. The highlighter's regular expressions can
+/// take time that grows with the square of a line's length: 160 kB of `a.a.a.` on one line of an `r`
+/// block is nine seconds, and 400 kB minutes, with the pager deaf to its keys meanwhile. Code
+/// written by hand stays well under this; what goes over is minified or generated, where colour
+/// helps least.
+const HIGHLIGHT_LINE_MAX: usize = 2048;
+
+/// How long one document's highlighting may take before the rest of its code is left plain.
+///
+/// It is the clock that is counted and not the text, though that makes what is coloured depend on
+/// the machine, because no count of bytes bounds the time: lines short enough to pass
+/// [`HIGHLIGHT_LINE_MAX`] can each take a second in some languages, and the more of them there have
+/// been the longer the next takes. It is looked at between lines. Thousands of lines of ordinary
+/// code take a fraction of this.
+///
+/// A build without optimisation is some thirty times slower and is given that much longer, so
+/// that it highlights what a release does; its tests compare what it prints.
+const HIGHLIGHT_TIME: Duration = Duration::from_secs(if cfg!(debug_assertions) { 30 } else { 1 });
 
 /// How to render a document.
 #[derive(Clone, Copy)]
@@ -85,13 +105,23 @@ pub(crate) fn render_lines(markdown: &str, options: &Options) -> io::Result<Rend
 /// Renders `markdown` to `out` as text laid out for `options.width` columns: prose is wrapped,
 /// rules and borders are sized to fit, and code is left as it is. Says where things ended up.
 pub(crate) fn render(markdown: &str, options: &Options, out: &mut impl Write) -> io::Result<Outline> {
+    render_within(markdown, options, HIGHLIGHT_TIME, out)
+}
+
+/// [`render`], with `highlight_time` to spend on highlighting code.
+fn render_within(
+    markdown: &str,
+    options: &Options,
+    highlight_time: Duration,
+    out: &mut impl Write,
+) -> io::Result<Outline> {
     use pulldown_cmark::Options as Syntax;
     let syntax =
         Syntax::ENABLE_TABLES | Syntax::ENABLE_FOOTNOTES | Syntax::ENABLE_STRIKETHROUGH | Syntax::ENABLE_TASKLISTS;
     // CR and CR LF end lines too; left in, they would be spelled out as `^M`.
     let markdown = markdown.replace("\r\n", "\n").replace('\r', "\n");
     let markdown = without_front_matter(&markdown);
-    let mut renderer = Renderer::new(*options);
+    let mut renderer = Renderer::new(*options, highlight_time);
     let quote_bar = renderer.muted("│") + " ";
     let mut out = Wrapper::new(out, options.width, quote_bar);
     // Nothing from the document reaches the renderer without being sanitised.
@@ -181,6 +211,8 @@ struct Renderer {
     link: Option<Link>,
     /// Numbers the hyperlinks, so that a terminal knows the parts of a wrapped one belong together.
     links_opened: usize,
+    /// How much longer highlighting may take: what is left of [`HIGHLIGHT_TIME`].
+    highlight_time: Duration,
     // How deeply each inline style is nested.
     bold: u32,
     italic: u32,
@@ -188,7 +220,7 @@ struct Renderer {
 }
 
 impl Renderer {
-    fn new(options: Options) -> Self {
+    fn new(options: Options, highlight_time: Duration) -> Self {
         Renderer {
             options,
             palette: options.theme.palette(),
@@ -205,6 +237,7 @@ impl Renderer {
             image: None,
             link: None,
             links_opened: 0,
+            highlight_time,
             bold: 0,
             italic: 0,
             strike: 0,
@@ -619,7 +652,7 @@ impl Renderer {
             }
             self.close_link(out)?;
             // Words that look like an address, but not this one, would mislead.
-            !says_where && (link.text.contains("://") || link.text.starts_with("www."))
+            !says_where && misleads(&link.text, &link.url)
         } else {
             !says_where
         };
@@ -731,7 +764,7 @@ impl Renderer {
         Ok(())
     }
 
-    fn write_code<W: Write>(&self, out: &mut Wrapper<W>, code: &CodeBlock) -> io::Result<()> {
+    fn write_code<W: Write>(&mut self, out: &mut Wrapper<W>, code: &CodeBlock) -> io::Result<()> {
         if !self.options.color {
             for line in code.text.lines() {
                 writeln!(out, "  {line}")?;
@@ -749,9 +782,27 @@ impl Renderer {
 
         let theme = &theme_set.themes[self.palette.syntax];
         let mut h = HighlightLines::new(syntax, theme);
+        // What a line that isn't highlighted is written in: the theme's colour for plain text.
+        let plain = syntect::highlighting::Style {
+            foreground: theme.settings.foreground.unwrap_or(syntect::highlighting::Color::WHITE),
+            ..syntect::highlighting::Style::default()
+        };
 
         for line in LinesWithEndings::from(code.text.as_str()) {
-            let ranges = h.highlight_line(line, syntax_set).map_err(io::Error::other)?;
+            // Too long a line is passed over, and the highlighter carries on after it as best it
+            // can. Running out of time, or an error, ends highlighting for good.
+            let highlighted = if line.len() > HIGHLIGHT_LINE_MAX || self.highlight_time.is_zero() {
+                None
+            } else {
+                let started = Instant::now();
+                let ranges = h.highlight_line(line, syntax_set).ok();
+                self.highlight_time = match &ranges {
+                    Some(_) => self.highlight_time.saturating_sub(started.elapsed()),
+                    None => Duration::ZERO,
+                };
+                ranges
+            };
+            let ranges = highlighted.unwrap_or_else(|| vec![(plain, line)]);
             let colored = syntect::util::as_24_bit_terminal_escaped(&ranges, false);
             let trimmed = colored.trim_end_matches('\n');
             writeln!(out, "  {trimmed}\x1b[0m")?;
@@ -818,6 +869,71 @@ fn is_line_break(html: &str) -> bool {
                 .trim_end()
                 .eq_ignore_ascii_case("br")
         })
+}
+
+/// Whether a link's `words` could be taken for an address other than `url`, where it really goes.
+///
+/// They could if they are written as one: with a scheme, or starting `www.`, or as a single word
+/// with a dot inside it, like `example.com/login`. Then only words that name the very host the
+/// link goes to are let be, and not even those if they have a scheme or `www.`, since then they
+/// spell out a whole address that isn't this one. Anything but ASCII in such words misleads too:
+/// there is no telling `exаmple.com` with a Cyrillic `а` from the real thing by looking.
+fn misleads(words: &str, url: &str) -> bool {
+    let words = fold(words);
+    let words = words.trim();
+    if words.contains("://")
+        || words.starts_with("www.")
+        || scheme(words).is_some_and(|(_, rest)| rest.starts_with('/'))
+    {
+        return true;
+    }
+    let dotted = words
+        .split('.')
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|pair| pair[0].ends_with(char::is_alphanumeric) && pair[1].starts_with(char::is_alphanumeric));
+    let one_word = !words.contains(char::is_whitespace);
+    one_word && dotted && (!words.is_ascii() || host(words) != host(&fold(url)))
+}
+
+/// `text` in lower case, with the look-alikes of the characters that give an address its shape
+/// turned into them: the colons, slashes and full stops of other scripts and of mathematics.
+fn fold(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '∶' | '꞉' | '﹕' | '：' | 'ː' | '։' | '׃' | '︰' => ':',
+            '⁄' | '∕' | '／' | '⧸' | '\\' => '/',
+            '。' | '．' | '｡' | '․' => '.',
+            _ => c,
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The scheme `address` starts with and what follows its colon, if it has one. `localhost:8080`
+/// hasn't: that is a port.
+fn scheme(address: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = address.split_once(':')?;
+    let named = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+    let port = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let is_port = !port.is_empty() && port.chars().all(|c| c.is_ascii_digit());
+    (named && !is_port).then_some((scheme, rest))
+}
+
+/// The host that `address`, already folded, names, without any `www.`: what is left of
+/// `https://user@www.example.com:8080/path` is `example.com`.
+fn host(address: &str) -> &str {
+    let rest = scheme(address).map_or(address, |(_, rest)| rest);
+    let authority = rest
+        .trim_start_matches('/')
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    let host = host.split(':').next().unwrap_or_default();
+    let host = host.trim_end_matches('.');
+    host.strip_prefix("www.").unwrap_or(host)
 }
 
 /// `url` as it goes in a hyperlink, or nothing if it shouldn't be clickable.

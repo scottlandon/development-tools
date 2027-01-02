@@ -17,8 +17,8 @@ fn scratch(name: &str) -> PathBuf {
 
 /// Yesterday (UTC), so fixture messages are always recent but never in the future.
 fn yesterday() -> String {
-    (chrono::Utc::now() - chrono::Duration::days(1))
-        .format("%Y-%m-%d")
+    (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24))
+        .strftime("%Y-%m-%d")
         .to_string()
 }
 
@@ -396,4 +396,135 @@ fn the_tui_draws_handles_keys_and_restores_the_terminal() {
         last = format!("ok={ok} enter={enter} leave={leave}\n{screen}");
     }
     panic!("TUI session didn't look right:\n{last}");
+}
+
+/// Runs BIN with `args` where there is no terminal to be found: in a session of its own, so
+/// without `/dev/tty`, and with nothing but pipes to read and write. Returns what it did, and what
+/// it ran `tput` with, `tput` being a stand-in that is first on its `PATH`.
+///
+/// Leaving the session takes `setsid`, which Rust's `Command` reaches only through `unsafe`, so
+/// perl does it: it is on macOS, and on anything that has git.
+fn run_without_a_terminal(name: &str, args: &[&str]) -> (Output, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("cc-usage-cli-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tput, log) = (dir.join("tput"), dir.join("ran"));
+    std::fs::write(&tput, "#!/bin/sh\necho \"$*\" >> \"$TPUT_LOG\"\necho 80\n").unwrap();
+    std::fs::set_permissions(&tput, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", dir.display());
+    // What this test rests on: the stand-in is the `tput` that would be run.
+    let found = Command::new("/bin/sh")
+        .args(["-c", "tput cols"])
+        .env("PATH", &path)
+        .env("TPUT_LOG", &log)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&found.stdout), "80\n", "{found:?}");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "cols\n");
+    std::fs::remove_file(&log).unwrap();
+
+    let out = Command::new("/usr/bin/perl")
+        .args([
+            "-MPOSIX",
+            "-e",
+            "setsid() != -1 or die qq(setsid: $!); exec @ARGV or die qq(exec: $!)",
+        ])
+        .arg(BIN)
+        .args(args)
+        .env_clear()
+        .env("PATH", &path)
+        .env("TPUT_LOG", &log)
+        .env("HOME", &dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    let ran = std::fs::read_to_string(&log).unwrap_or_default();
+    std::fs::remove_dir_all(&dir).unwrap();
+    (out, ran)
+}
+
+/// The terminal library, asked for a size where there is no terminal, runs `tput` from `PATH`;
+/// cc-usage runs no other program, whatever it is started with.
+#[test]
+fn without_a_terminal_it_says_so_and_runs_nothing() {
+    let (out, ran) = run_without_a_terminal("tui", &["--demo"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(stdout(&out), "");
+    assert_eq!(
+        stderr(&out),
+        "cc-usage: standard output is not a terminal; use --print for a plain-text report\n"
+    );
+    assert_eq!(ran, "", "ran tput");
+
+    let (out, ran) = run_without_a_terminal("print", &["--demo", "--print"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("By model"), "{out:?}");
+    assert_eq!(ran, "", "ran tput");
+}
+
+/// What a transcript or a command line says is repeated, but never obeyed: an escape sequence
+/// in a model's name or a mistyped argument is spelled out.
+#[test]
+fn nothing_read_or_typed_can_send_the_terminal_an_escape_sequence() {
+    let projects = scratch("hostile").join("projects");
+    let dir = projects.join("-tmp-app");
+    fs::create_dir_all(&dir).unwrap();
+    let line = r#"{"timestamp":"{DATE}T10:00:00Z","cwd":"/tmp/a\u001b]0;PWN\u0007pp","message":{"id":"m1","model":"claude-\u001b[2J\u009b31mevil-5","usage":{"input_tokens":5,"output_tokens":7}}}"#;
+    fs::write(dir.join("s1.jsonl"), line.replace("{DATE}", &yesterday()) + "\n").unwrap();
+    let out = run(&["--print", "--projects-dir", projects.to_str().unwrap()], &[]);
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains("^[[2J<9B>31mevil-5"), "{text}");
+    assert!(!text.contains(|c: char| c.is_control() && c != '\n'), "{text:?}");
+
+    for args in [
+        &["--frob\x1b]0;PWN\x07"][..],
+        &["--range", "1\x1b[2Jd"],
+        &["--theme", "\u{9b}31mneon"],
+        &["--color", "\x1b[31m"],
+    ] {
+        let out = run(args, &[]);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let said = stderr(&out);
+        assert!(
+            said.starts_with("cc-usage: unknown ") && said.contains('^') | said.contains("<9B>"),
+            "{said:?}"
+        );
+        assert!(
+            !said.contains(|c: char| c.is_control() && c != '\n'),
+            "{args:?}: {said:?}"
+        );
+    }
+}
+
+/// An argument need not be text. Only a directory may be anything else.
+#[cfg(unix)]
+#[test]
+fn an_argument_that_is_not_unicode_is_an_error_and_not_a_panic() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let odd = OsStr::from_bytes(b"caf\xe9\x1b[2J");
+    let run = |args: &[&OsStr]| Command::new(BIN).args(args).env_clear().output().unwrap();
+
+    let out = run(&[odd]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(
+        stderr(&out),
+        "cc-usage: unknown argument 'caf\u{fffd}^[[2J' (try --help)\n"
+    );
+
+    let out = run(&[OsStr::new("--range"), odd]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(
+        stderr(&out),
+        "cc-usage: --range value 'caf\u{fffd}^[[2J' is not valid UTF-8\n"
+    );
+
+    // A directory of that name is looked for like any other, and here not found.
+    let out = run(&[OsStr::new("--print"), OsStr::new("--projects-dir"), odd]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("TOTAL"), "{out:?}");
 }

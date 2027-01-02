@@ -13,7 +13,7 @@
 //! asks `pal()` rather than threading a palette through every function, and because it is
 //! thread-local the parallel test runner can't make one test see another's theme.
 
-use ratatui::style::{Color, Style};
+use ratatui_core::style::{Color, Style};
 use std::cell::Cell;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

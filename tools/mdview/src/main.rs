@@ -5,6 +5,7 @@ mod background;
 mod pager;
 mod render;
 mod sanitize;
+mod screen;
 mod search;
 mod signals;
 mod source;
@@ -13,7 +14,6 @@ mod theme;
 mod wrap;
 
 use args::{Args, Command, Environment, Paging, USAGE};
-use crossterm::terminal;
 use pager::Pager;
 use source::Document;
 use std::io::{self, IsTerminal, Write};
@@ -102,11 +102,7 @@ fn show(
     notice: Option<String>,
     options: render::Options,
 ) -> io::Result<Option<i32>> {
-    // Some pseudo-terminals report a size of zero, which is as good as not knowing it.
-    let (term_width, term_height) = terminal::size()
-        .ok()
-        .filter(|&(width, _)| width > 0)
-        .unwrap_or((80, 24));
+    let (term_width, term_height) = screen::size().unwrap_or((80, 24));
     let options = render::Options {
         width: usize::from(term_width),
         ..options

@@ -89,6 +89,26 @@ fn a_bad_flag_or_value_is_a_usage_error_rather_than_a_wait_on_stdin() {
     }
 }
 
+/// What is wrong is said on the terminal, in the words of whoever named the file or set the variable.
+#[test]
+fn a_usage_error_cannot_send_anything_to_the_terminal() {
+    let title = "\x1b]0;PWN\x07";
+    let from_theme = run_with(&[], &[("MDVIEW_THEME", title)], SAMPLE);
+    let outputs = [
+        run(&[&format!("-x{title}.md")], SAMPLE),
+        run(&[&format!("--color={title}")], SAMPLE),
+        run(&["--links", title], SAMPLE),
+        run(&[&format!("--theme={title}")], SAMPLE),
+        from_theme,
+    ];
+    for out in outputs {
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let error = stderr(&out);
+        assert!(error.contains("^[]0;PWN^G") && error.contains("Usage:"), "{error:?}");
+        assert!(!error.contains(['\x1b', '\x07']), "{error:?}");
+    }
+}
+
 #[test]
 fn asking_for_no_pager_or_the_pager_changes_nothing_in_a_pipe() {
     let piped = printed(&[], &[]);
@@ -131,6 +151,26 @@ fn version_and_help() {
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sample.md");
 const README: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/README.md");
+
+/// Lines short enough to be highlighted can still be slow: without a limit these take minutes in
+/// a release build, which gives them a second.
+#[test]
+#[ignore = "an unoptimised build takes a minute over it: cargo test --release -p mdview -- --ignored"]
+fn code_made_to_be_slow_to_highlight_is_not_waited_for() {
+    let line = "a.".repeat(1000);
+    let markdown = format!("```java\n{}```\n", format!("{line}\n").repeat(2000));
+    let started = std::time::Instant::now();
+    let out = run(&["--color=always"], &markdown);
+    let took = started.elapsed();
+    assert!(out.status.success(), "{out:?}");
+    let allowed = if cfg!(debug_assertions) { 180 } else { 10 };
+    assert!(took < std::time::Duration::from_secs(allowed), "took {took:?}");
+    // Every line is still shown, the later ones in a single colour.
+    let text = stdout(&out);
+    assert_eq!(text.lines().count(), 2002, "{text:?}");
+    let plain = text.matches(&line).count();
+    assert!((1..2000).contains(&plain), "{plain} lines left plain: {text:?}");
+}
 
 fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
@@ -181,6 +221,126 @@ fn a_missing_file_or_a_directory_is_reported_and_the_rest_shown() {
         assert_eq!(among.status.code(), Some(1), "{among:?}");
         assert!(stdout(&among).contains("Welcome to mdview"), "{among:?}");
         assert!(stderr(&among).contains(reason), "{among:?}");
+    }
+}
+
+/// A pipe nobody writes to and a link to `/dev/zero`, as `mdview *` might come across them.
+#[test]
+fn what_is_not_a_regular_file_is_reported_and_the_rest_shown() {
+    let dir = std::env::temp_dir().join(format!("mdview-cli-special-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let (pipe, zero, good) = (path("pipe.md"), path("zero.md"), path("good.md"));
+    assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+    std::fs::write(&good, "# Good\n").unwrap();
+
+    // Standard input is closed at once by `run`, so only the named pipe could be waited on.
+    let (done, result) = std::sync::mpsc::channel();
+    let args = [pipe.clone(), zero.clone(), good];
+    std::thread::spawn(move || done.send(run(&[&args[0], &args[1], &args[2]], "")));
+    let out = result.recv_timeout(std::time::Duration::from_secs(20));
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = out.expect("mdview came back");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let error = stderr(&out);
+    assert!(
+        error.contains(&format!("mdview: {pipe}: not a regular file")),
+        "{error}"
+    );
+    assert!(
+        error.contains(&format!("mdview: {zero}: not a regular file")),
+        "{error}"
+    );
+    assert!(stdout(&out).contains("Good\n═"), "{out:?}");
+}
+
+/// `mdview <(command)` names a pipe too, but one that was asked for.
+#[test]
+fn a_pipe_the_shell_made_is_still_read() {
+    for name in ["/dev/stdin", "/dev/fd/0"] {
+        let out = run(&[name], "# Piped\n");
+        assert!(out.status.success(), "{name}: {out:?}");
+        assert!(stdout(&out).contains("Piped\n═"), "{name}: {out:?}");
+    }
+}
+
+#[test]
+fn standard_input_without_an_end_is_given_up_on() {
+    // A byte more than is read of any one input.
+    let endless = "a".repeat(64 * 1024 * 1024 + 1);
+    let out = run(&[], &endless);
+    assert_eq!(out.status.code(), Some(1), "{:?}", out.status);
+    assert_eq!(stdout(&out), "");
+    assert_eq!(
+        stderr(&out),
+        "mdview: standard input: is longer than 64 MiB, the most mdview reads\n"
+    );
+}
+
+/// Runs BIN with `args` where there is no terminal to be found: in a session of its own, so
+/// without `/dev/tty`, and with nothing but pipes to read and write. Returns what it did, and what
+/// it ran `tput` with, `tput` being a stand-in that is first on its `PATH`.
+///
+/// Leaving the session takes `setsid`, which Rust's `Command` reaches only through `unsafe`, so
+/// perl does it: it is on macOS, and on anything that has git.
+fn run_without_a_terminal(name: &str, args: &[&str]) -> (Output, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("mdview-cli-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tput, log) = (dir.join("tput"), dir.join("ran"));
+    std::fs::write(&tput, "#!/bin/sh\necho \"$*\" >> \"$TPUT_LOG\"\necho 80\n").unwrap();
+    std::fs::set_permissions(&tput, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", dir.display());
+    // What this test rests on: the stand-in is the `tput` that would be run.
+    let found = Command::new("/bin/sh")
+        .args(["-c", "tput cols"])
+        .env("PATH", &path)
+        .env("TPUT_LOG", &log)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&found.stdout), "80\n", "{found:?}");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "cols\n");
+    std::fs::remove_file(&log).unwrap();
+
+    let out = Command::new("/usr/bin/perl")
+        .args([
+            "-MPOSIX",
+            "-e",
+            "setsid() != -1 or die qq(setsid: $!); exec @ARGV or die qq(exec: $!)",
+        ])
+        .arg(BIN)
+        .args(args)
+        .env_clear()
+        .env("PATH", &path)
+        .env("TPUT_LOG", &log)
+        .env("HOME", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let ran = std::fs::read_to_string(&log).unwrap_or_default();
+    std::fs::remove_dir_all(&dir).unwrap();
+    (out, ran)
+}
+
+/// The terminal library, asked for a size where there is no terminal, runs `tput` from `PATH`.
+#[test]
+fn no_other_program_is_run_to_find_the_width() {
+    for args in [&[FIXTURE][..], &["-P", FIXTURE], &["--pager", FIXTURE]] {
+        let (out, ran) = run_without_a_terminal("tput", args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert_eq!(ran, "", "{args:?} ran tput");
+        // Eighty columns, when nothing says otherwise.
+        let text = stdout(&out);
+        assert!(text.contains("Welcome to mdview"), "{args:?}: {text}");
+        let widest = text.lines().map(|line| line.chars().count()).max();
+        assert!(
+            widest.is_some_and(|width| (60..=80).contains(&width)),
+            "{args:?}: {widest:?}"
+        );
     }
 }
 

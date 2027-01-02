@@ -8,7 +8,7 @@ cost, by reading the transcript files Claude Code already writes on your machine
 <sub>Every screenshot here is synthetic data from `cc-usage --demo`, not real usage.</sub>
 
 **It only reads.** It writes no files, makes no network connections, runs no other programs, and opens
-nothing except Claude Code's `*.jsonl` transcripts. [What it reads, exactly](#what-it-reads-exactly) and
+nothing except Claude Code's `*.jsonl` transcripts and the system's time zone data. [What it reads, exactly](#what-it-reads-exactly) and
 [how those promises are enforced](#what-it-never-does) are spelled out below.
 
 ## Install
@@ -81,6 +81,19 @@ not followed, so a link cannot lead it outside the transcript directory. Credent
 saved tool output (`.txt`, `.json`), `.env` files and anything else in or next to those directories are never
 opened. This is covered by tests.
 
+**The time zone.** Days and clock times are shown in your local time zone, so cc-usage has to find out which
+one that is. It uses the [jiff](https://crates.io/crates/jiff) library for this, which on macOS and Linux:
+
+- reads `$TZ` (a zone name, a POSIX rule, or the path of a zone file) and `$TZDIR`;
+- lists the names in the system's zone database, `/usr/share/zoneinfo` (or `$TZDIR`; failing that
+  `/usr/share/lib/zoneinfo` or `/etc/zoneinfo`), without opening the files;
+- reads where the `/etc/localtime` link points, and opens the one zone file that `$TZ` or that link names, for
+  example `/usr/share/zoneinfo/Europe/London`. If `/etc/localtime` is a plain file, it reads that instead.
+
+While cc-usage runs, jiff looks at that file's modification time every few minutes, and reads it again if it
+has changed. These are the only files read other than transcripts. No time zone data is compiled into the
+binary; if none is found on the system, times are in UTC.
+
 **What it takes from them.** A transcript line holds one event, and the lines that carry usage are the
 assistant's messages. Only lines containing the text `"usage"` are parsed; the rest are skipped without being
 looked at. From each parsed line cc-usage takes exactly:
@@ -127,17 +140,17 @@ counted. A message shows up when Claude Code finishes writing it, not token by t
 
 ## What it never does
 
-- **Read anything but transcripts.** No keys, tokens, credentials, settings, history or shell files. The only
-  environment variables it reads are `HOME`, `CLAUDE_CONFIG_DIR` (to find the transcripts) and `COLORTERM`
-  (to choose colour depth).
+- **Read anything but transcripts and the system's time zone data.** No keys, tokens, credentials, settings,
+  history or shell files. The only environment variables it reads are `HOME`, `CLAUDE_CONFIG_DIR` (to find the
+  transcripts), `COLORTERM` (to choose colour depth), and `TZ` and `TZDIR` (read by the time zone library).
 - **Write anything.** No cache, config, theme or log file. The only output is the terminal (or stdout for `--print`).
 - **Use the network.** No sockets, no telemetry, no update check. The dependency list contains no network
   library, and CI fails if one appears.
 - **Run other programs**, or contain `unsafe` code.
 
 These aren't just claims. `tests/policy.rs` scans the production source and fails the build if it gains a file
-write, a socket, a subprocess, a filesystem call outside the scanner, an unlisted environment variable or an
-unreviewed dependency; `deny.toml` bans HTTP, TLS and async-network crates from the dependency tree; and the
+write, a socket, a subprocess, a filesystem call outside the scanner, an unlisted environment variable, an
+unreviewed dependency or a new feature of the time zone library; `deny.toml` bans HTTP, TLS and async-network crates from the dependency tree; and the
 scanner has tests for the file-type and symlink rules above.
 
 **Check it yourself** (macOS). Run the real binary with the network blocked, all file writes blocked and your

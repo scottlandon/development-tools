@@ -1,6 +1,7 @@
 //! The full-screen pager over rendered lines, laid out again when the terminal changes width.
 
 use crate::render::{CodeRegion, Rendered};
+use crate::sanitize;
 use crate::search::Pattern;
 use crate::signals::{self, Received};
 use crate::source::Document;
@@ -12,7 +13,7 @@ use crossterm::event::{
 };
 use crossterm::style::{Attribute, SetAttribute};
 use crossterm::terminal::{
-    self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use crossterm::{execute, queue};
 use std::borrow::Cow;
@@ -359,7 +360,7 @@ impl Pager {
 
             if stale {
                 // Refresh size before drawing to handle terminal resizes
-                if let Ok((width, height)) = terminal::size() {
+                if let Some((width, height)) = crate::screen::size() {
                     self.resize(width, height)?;
                 }
                 self.draw(out)?;
@@ -751,6 +752,9 @@ impl Pager {
 
     fn typing_key(&mut self, prompt: Prompt, code: KeyCode, ctrl: bool, motion: Option<Motion>) -> ControlFlow<()> {
         match code {
+            // A terminal can be made to send control characters that are not keys, in a paste or
+            // as C1 bytes; they would be echoed back to it.
+            KeyCode::Char(c) if c.is_control() => {}
             KeyCode::Char(c) if !ctrl => self.input.push(c),
             KeyCode::Backspace => {
                 self.input.pop();
@@ -818,7 +822,7 @@ impl Pager {
             lines.keys().next_back()
         };
         let Some(line) = ahead.map(|(line, _)| line).or(around).copied() else {
-            let message = format!("pattern not found: {}", search.pattern.text());
+            let message = format!("pattern not found: {}", sanitize::line(search.pattern.text()));
             self.notify(message);
             return;
         };
@@ -830,7 +834,7 @@ impl Pager {
         let nth = lines.range(..=line).count();
         let mut message = format!(
             "{sign}{}  line {nth} of {} with a match",
-            search.pattern.text(),
+            sanitize::line(search.pattern.text()),
             lines.len()
         );
         if ahead.is_none() {
@@ -853,7 +857,7 @@ impl Pager {
             "p" => self.previous_document(),
             "toc" => self.open_contents(),
             "" => {}
-            _ => self.notify(format!("unknown command: {command}")),
+            _ => self.notify(format!("unknown command: {}", sanitize::line(command))),
         }
         ControlFlow::Continue(())
     }
@@ -909,7 +913,7 @@ impl Pager {
     /// What the status bar says.
     fn status(&self) -> String {
         match self.mode {
-            Mode::Typing(prompt) => return format!("{}{}", prompt.sign(), self.input),
+            Mode::Typing(prompt) => return format!("{}{}", prompt.sign(), sanitize::line(&self.input)),
             Mode::Help(_) => return " help  q or Esc to close".to_string(),
             Mode::Contents(_) => return " contents  Enter to jump, q or Esc to close".to_string(),
             Mode::Normal => {}

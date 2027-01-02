@@ -6,6 +6,7 @@
 
 use crate::background::{self, Interrupted, Rgb};
 use crate::render;
+use crate::sanitize;
 use crate::source;
 use crate::theme::{self, ThemeChoice};
 use std::ffi::OsString;
@@ -55,7 +56,10 @@ impl When {
             "auto" => Ok(When::Auto),
             "always" => Ok(When::Always),
             "never" => Ok(When::Never),
-            _ => Err(format!("{flag} takes auto, always or never, not `{value}`")),
+            _ => Err(format!(
+                "{flag} takes auto, always or never, not `{}`",
+                sanitize::line(value)
+            )),
         }
     }
 }
@@ -201,7 +205,9 @@ impl Args {
 
 /// The theme called `name`, which `source`, a flag or a variable, asked for.
 fn theme_named(source: &str, name: &str) -> Result<ThemeChoice, String> {
-    ThemeChoice::from_name(name).ok_or_else(|| format!("{source} takes {}, not `{name}`", theme::NAMES))
+    // The name may be anything at all, and it is a terminal that the complaint is printed to.
+    ThemeChoice::from_name(name)
+        .ok_or_else(|| format!("{source} takes {}, not `{}`", theme::NAMES, sanitize::line(name)))
 }
 
 /// Reads the arguments that follow the program's name. A flag's value may follow `=` or come next.
@@ -219,7 +225,8 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
             files_only = true;
             continue;
         }
-        let unexpected = || format!("unexpected argument `{}`", arg.display());
+        // A file whose name starts with `-`, found by a `*`, ends up here: its name may be anything.
+        let unexpected = || format!("unexpected argument `{}`", sanitize::name(&arg));
         let text = arg.to_str().ok_or_else(unexpected)?;
         let (flag, inline) = match text.split_once('=') {
             Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
@@ -485,5 +492,37 @@ mod tests {
             let error = command(args).unwrap_err();
             assert!(error.contains(message), "{args:?}: {error}");
         }
+    }
+
+    /// A usage error is printed to the terminal, so it must not carry anything the terminal would act on.
+    #[test]
+    fn a_mistake_is_repeated_without_its_control_characters() {
+        let title = "\x1b]0;PWN\x07";
+        for (args, message) in [
+            // A file of this name, found by `*.md`.
+            (vec![format!("-x{title}.md")], "unexpected argument `-x^[]0;PWN^G.md`"),
+            (vec![format!("--color={title}")], "not `^[]0;PWN^G`"),
+            (vec!["--links".to_string(), title.to_string()], "not `^[]0;PWN^G`"),
+            (vec![format!("--theme={title}\u{9b}2J")], "not `^[]0;PWN^G<9B>2J`"),
+        ] {
+            let error = parse(args.iter().map(OsString::from)).unwrap_err();
+            assert!(error.contains(message), "{args:?}: {error:?}");
+            assert!(!error.contains(char::is_control), "{args:?}: {error:?}");
+        }
+
+        let env = environment(true, &[("MDVIEW_THEME", title)]);
+        let error = view(&[]).options(&env).err().unwrap();
+        assert!(
+            error.contains("MDVIEW_THEME takes") && error.contains("not `^[]0;PWN^G`"),
+            "{error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_flag_that_is_not_text_is_named_as_well_as_it_can_be() {
+        use std::os::unix::ffi::OsStringExt;
+        let error = parse([OsString::from_vec(b"--\xff\x1b[2J".to_vec())]).unwrap_err();
+        assert_eq!(error, "unexpected argument `--\u{fffd}^[[2J`");
     }
 }

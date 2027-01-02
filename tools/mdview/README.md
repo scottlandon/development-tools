@@ -89,7 +89,11 @@ mdview --theme=light README.md    # if auto picks the wrong theme
 - YAML (`---`) or TOML (`+++`) front matter at the start of a document is hidden
 - Dark and light [themes](#themes), picked to suit the terminal's background, and Solarized ones
 - Safe to point at a file you don't trust: control characters and escape sequences in the document, including ones
-  written as entities such as `&#27;`, are shown as text (`^[`, `^G`, `<9B>`) instead of reaching your terminal
+  written as entities such as `&#27;`, are shown as text (`^[`, `^G`, `<9B>`) instead of reaching your terminal.
+  Characters that show nothing but change how the text reads are spelled out too, as `<U+202E>`: the ones that
+  reorder text (bidirectional marks, embeddings, overrides and isolates), zero-width spaces and joiners, the
+  byte-order mark and the invisible tag characters. A joiner is left alone between the letters of the scripts that
+  need it and inside an emoji, and tags where they make a flag
 
 ## Usage
 
@@ -204,7 +208,9 @@ clickable and its address is left out. The address is still shown, as `words (ur
 - in terminals that would silently drop the link, which `auto` recognises: macOS Terminal.app, the Linux console,
   `TERM=dumb`, and inside tmux or screen. If your multiplexer passes OSC 8 through, use `--links=always`
 - for anything that isn't an `http`, `https` or `mailto` address, such as a relative path or `#anchor`
-- when the words look like an address that differs from where the link really goes
+- when the words look like an address that differs from where the link really goes: they have a scheme or start
+  `www.`, or are a single word with a dot in it, like `example.com/login`, that names another host or has
+  anything but ASCII in it
 
 An unrecognised terminal without OSC 8 support would show only the words; `--links=never` brings the addresses back.
 
@@ -248,5 +254,10 @@ If `auto` gets it wrong, name the theme: `--theme=light`, or `export MDVIEW_THEM
 - HTML is not interpreted. `<br>` starts a new line (it is a space in headings and table cells); every other tag,
   comment or block of HTML is shown as it is written, dimmed.
 - Images are not displayed, only labelled.
-- Bidirectional and other invisible Unicode formatting characters are not flagged, so don't rely on mdview to show
-  you exactly what a hostile file contains.
+- Long code is not all highlighted. A line of more than 2048 bytes is shown in one colour, and so is the rest of a
+  document's code once its highlighting has taken a second, which only code written to be slow should.
+- Only regular files are read, and nothing longer than 64 MiB, standard input included. A named pipe or a device is
+  reported and passed over, except `/dev/stdin` and `/dev/fd/N`, so `mdview <(command)` works.
+- Letters that look alike are not told apart. Invisible characters are [spelled out](#features) and a link whose
+  words name another host shows its address, but `раураl.com` in Cyrillic letters reads as it is written unless it
+  is a link's words, so don't rely on mdview alone to show you exactly what a hostile file says.
