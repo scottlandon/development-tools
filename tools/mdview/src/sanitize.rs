@@ -34,6 +34,11 @@ pub(crate) fn name(name: &std::ffi::OsStr) -> String {
     clean(&name.to_string_lossy(), false).into_owned()
 }
 
+/// Something typed, or from the command line or the environment, made safe to print in a message.
+pub(crate) fn line(text: &str) -> Cow<'_, str> {
+    clean(text, false)
+}
+
 fn cow(text: CowStr<'_>, lines: bool) -> CowStr<'_> {
     match clean(&text, lines) {
         Cow::Borrowed(_) => text,

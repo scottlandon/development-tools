@@ -89,6 +89,26 @@ fn a_bad_flag_or_value_is_a_usage_error_rather_than_a_wait_on_stdin() {
     }
 }
 
+/// What is wrong is said on the terminal, in the words of whoever named the file or set the variable.
+#[test]
+fn a_usage_error_cannot_send_anything_to_the_terminal() {
+    let title = "\x1b]0;PWN\x07";
+    let from_theme = run_with(&[], &[("MDVIEW_THEME", title)], SAMPLE);
+    let outputs = [
+        run(&[&format!("-x{title}.md")], SAMPLE),
+        run(&[&format!("--color={title}")], SAMPLE),
+        run(&["--links", title], SAMPLE),
+        run(&[&format!("--theme={title}")], SAMPLE),
+        from_theme,
+    ];
+    for out in outputs {
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let error = stderr(&out);
+        assert!(error.contains("^[]0;PWN^G") && error.contains("Usage:"), "{error:?}");
+        assert!(!error.contains(['\x1b', '\x07']), "{error:?}");
+    }
+}
+
 #[test]
 fn asking_for_no_pager_or_the_pager_changes_nothing_in_a_pipe() {
     let piped = printed(&[], &[]);
