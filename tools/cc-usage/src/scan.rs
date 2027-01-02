@@ -9,12 +9,12 @@
 
 use crate::cast;
 use memchr::memmem;
-use rayon::prelude::*;
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
 use crate::timeutil::parse_iso;
@@ -268,6 +268,70 @@ pub fn default_roots() -> Vec<PathBuf> {
     .collect()
 }
 
+/// Re-read `path` if it is new or its size or modification time changed: the whole file, or only
+/// what was appended after the saved offset.
+fn read_update(known: &BTreeMap<String, FileEntry>, root: &Path, path: &Path) -> Option<(String, FileEntry)> {
+    let key = path.to_string_lossy().into_owned();
+    let md = std::fs::metadata(path).ok()?;
+    let (size, mt) = (md.len(), mtime_ns(&md));
+    let prev = known.get(&key);
+    if let Some(p) = prev
+        && p.size == size
+        && p.mtime_ns == mt
+    {
+        return None;
+    }
+    let mut entry = match prev {
+        Some(p) if size >= p.offset => p.clone(),
+        _ => {
+            let (project, session) = identify(root, path);
+            FileEntry {
+                project,
+                session,
+                ..Default::default()
+            }
+        }
+    };
+    let mut f = std::fs::File::open(path).ok()?;
+    f.seek(SeekFrom::Start(entry.offset)).ok()?;
+    let mut buf = Vec::with_capacity(usize::try_from(size - entry.offset.min(size)).unwrap_or(0));
+    f.read_to_end(&mut buf).ok()?;
+    let used = parse_chunk(&buf, &mut entry);
+    entry.offset += used as u64;
+    entry.size = size;
+    entry.mtime_ns = mt;
+    dedupe(&mut entry.recs);
+    Some((key, entry))
+}
+
+/// `f` over every item, on all cores, keeping what it returns (in no particular order). The
+/// threads take the next item from a shared counter, so one huge file doesn't hold up the rest.
+fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Option<R> + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(items.len());
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut out = Vec::new();
+        while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+            out.extend(f(item));
+        }
+        out
+    };
+    if threads <= 1 {
+        return work();
+    }
+    std::thread::scope(|scope| {
+        let others: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
+        let mut out = work();
+        for t in others {
+            // A panic in a worker thread is a bug; pass it on rather than drop that thread's files.
+            out.extend(t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+        }
+        out
+    })
+}
+
 pub struct Scanner {
     roots: Vec<PathBuf>,
     pub files: BTreeMap<String, FileEntry>,
@@ -291,42 +355,7 @@ impl Scanner {
         }
 
         let known = &self.files;
-        let updates: Vec<(String, FileEntry)> = found
-            .par_iter()
-            .filter_map(|(root, path)| {
-                let key = path.to_string_lossy().into_owned();
-                let md = std::fs::metadata(path).ok()?;
-                let (size, mt) = (md.len(), mtime_ns(&md));
-                let prev = known.get(&key);
-                if let Some(p) = prev
-                    && p.size == size
-                    && p.mtime_ns == mt
-                {
-                    return None;
-                }
-                let mut entry = match prev {
-                    Some(p) if size >= p.offset => p.clone(),
-                    _ => {
-                        let (project, session) = identify(root, path);
-                        FileEntry {
-                            project,
-                            session,
-                            ..Default::default()
-                        }
-                    }
-                };
-                let mut f = std::fs::File::open(path).ok()?;
-                f.seek(SeekFrom::Start(entry.offset)).ok()?;
-                let mut buf = Vec::with_capacity(usize::try_from(size - entry.offset.min(size)).unwrap_or(0));
-                f.read_to_end(&mut buf).ok()?;
-                let used = parse_chunk(&buf, &mut entry);
-                entry.offset += used as u64;
-                entry.size = size;
-                entry.mtime_ns = mt;
-                dedupe(&mut entry.recs);
-                Some((key, entry))
-            })
-            .collect();
+        let updates = in_parallel(&found, |(root, path)| read_update(known, root, path));
 
         let live: HashSet<String> = found.iter().map(|(_, p)| p.to_string_lossy().into_owned()).collect();
         let changed = !updates.is_empty();
@@ -341,6 +370,27 @@ impl Scanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_parallel_visits_every_item_once() {
+        for n in [0usize, 1, 2, 3, 1000] {
+            let items: Vec<usize> = (0..n).collect();
+            let mut kept = in_parallel(&items, |&i| (i % 3 != 0).then_some(i * 2));
+            kept.sort_unstable();
+            let expected: Vec<usize> = (0..n).filter(|i| i % 3 != 0).map(|i| i * 2).collect();
+            assert_eq!(kept, expected, "{n} items");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "boom")]
+    fn in_parallel_passes_a_panic_on() {
+        let items: Vec<usize> = (0..64).collect();
+        in_parallel(&items, |&i| {
+            assert!(i != 63, "boom");
+            Some(i)
+        });
+    }
 
     fn line(id: &str, rid: &str, out: u64, ts: &str) -> String {
         format!(

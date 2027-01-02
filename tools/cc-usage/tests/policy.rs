@@ -174,7 +174,7 @@ fn dependencies_are_exactly_the_reviewed_set() {
     // README ("What it reads, exactly") and SECURITY.md say so; keep them true if this list changes.
     assert_eq!(
         names,
-        ["jiff", "memchr", "ratatui", "rayon", "serde", "serde_json"],
+        ["jiff", "memchr", "ratatui", "serde", "serde_json"],
         "a new dependency is a new thing that can read, write or phone home: review it, then update \
          this list, deny.toml and the README together"
     );
