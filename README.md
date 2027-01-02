@@ -88,9 +88,9 @@ x86-64 / arm64 Linux. Windows is not supported yet.
 ## Privacy
 
 The tools run entirely on your machine. `cc-usage` only reads: it opens Claude Code's `*.jsonl` transcripts
-(by default under `~/.claude/projects`) and nothing else, keeps only token counts, model names, timestamps, project
-folder names and a fast-mode yes/no flag per message, writes no files, and makes no network connections. Tests and CI
-enforce this.
+(by default under `~/.claude/projects`) and, to learn your time zone, the system's time zone data, and nothing else.
+It keeps only token counts, model names, timestamps, project folder names and a fast-mode yes/no flag per message,
+writes no files and makes no network connections. Tests and CI enforce this.
 [Details and a way to verify it yourself](tools/cc-usage/README.md#what-it-reads-exactly).
 
 `mdview` reads only standard input and the files you name on its command line, a few environment variables about

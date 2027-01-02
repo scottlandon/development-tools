@@ -255,7 +255,7 @@ fn resize_sequence_is_stable() {
 /// A Live-tab app whose data is "now": a message every 20 s for the last few minutes.
 fn live_app() -> App {
     let mut a = app_with(2, Range::Week);
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::timeutil::now();
     let mut ds = dataset(2);
     let n = ds.rows.len();
     for (i, r) in ds.rows.iter_mut().enumerate() {

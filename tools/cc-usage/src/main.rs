@@ -144,7 +144,7 @@ fn main() -> ExitCode {
 
     if args.print {
         let ds = if args.demo {
-            demo::dataset(chrono::Utc::now().timestamp())
+            demo::dataset(timeutil::now())
         } else {
             let mut sc = scan::Scanner::new(roots);
             sc.scan();
@@ -159,7 +159,7 @@ fn main() -> ExitCode {
     app.truecolor = args.truecolor.unwrap_or_else(ui::theme::detect_truecolor);
     let worker = if args.demo {
         app.roots = vec!["(demo data)".into()];
-        app.on_msg(Msg::Data(Arc::new(demo::dataset(chrono::Utc::now().timestamp()))));
+        app.on_msg(Msg::Data(Arc::new(demo::dataset(timeutil::now()))));
         app.on_msg(Msg::Scanning(false));
         None
     } else {

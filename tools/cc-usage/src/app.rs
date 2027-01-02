@@ -188,7 +188,7 @@ impl App {
             model: self.model_filter,
             project: self.project_filter,
         };
-        self.live = agg::compute_live(&self.ds, f, self.live_window, chrono::Utc::now().timestamp());
+        self.live = agg::compute_live(&self.ds, f, self.live_window, timeutil::now());
         self.dirty = true;
     }
 
@@ -508,9 +508,7 @@ mod tests {
 
     fn loaded(range: Range) -> App {
         let mut a = App::new(range);
-        a.on_msg(Msg::Data(Arc::new(crate::demo::dataset(
-            chrono::Utc::now().timestamp(),
-        ))));
+        a.on_msg(Msg::Data(Arc::new(crate::demo::dataset(timeutil::now()))));
         a
     }
 
@@ -526,9 +524,7 @@ mod tests {
     fn data_fills_the_summary_and_the_spinner_only_shows_for_the_first_load() {
         let mut a = App::new(Range::Week);
         assert!(a.scanning && !a.have_data, "starts out waiting for the first scan");
-        a.on_msg(Msg::Data(Arc::new(crate::demo::dataset(
-            chrono::Utc::now().timestamp(),
-        ))));
+        a.on_msg(Msg::Data(Arc::new(crate::demo::dataset(timeutil::now()))));
         assert!(a.have_data);
         assert!(a.summary.total.msgs > 0 && a.summary.total.cost > 0.0);
         assert!(!a.models_sorted.is_empty() && !a.projects_sorted.is_empty() && !a.sess_order.is_empty());
@@ -543,14 +539,10 @@ mod tests {
         let mut a = loaded(Range::All);
         a.model_filter = Some(999);
         a.project_filter = Some(999);
-        a.on_msg(Msg::Data(Arc::new(crate::demo::dataset(
-            chrono::Utc::now().timestamp(),
-        ))));
+        a.on_msg(Msg::Data(Arc::new(crate::demo::dataset(timeutil::now()))));
         assert_eq!((a.model_filter, a.project_filter), (None, None));
         a.model_filter = Some(0);
-        a.on_msg(Msg::Data(Arc::new(crate::demo::dataset(
-            chrono::Utc::now().timestamp(),
-        ))));
+        a.on_msg(Msg::Data(Arc::new(crate::demo::dataset(timeutil::now()))));
         assert_eq!(a.model_filter, Some(0), "a valid filter survives a rescan");
     }
 

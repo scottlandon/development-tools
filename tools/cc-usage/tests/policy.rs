@@ -136,6 +136,23 @@ fn only_these_environment_variables_are_read() {
     }
 }
 
+/// The time zone must come from the system. jiff's default features would compile a copy of the
+/// time zone database into the binary instead, and its `js`, `logging` and `serde` features pull in
+/// more crates.
+#[test]
+fn jiff_has_only_the_reviewed_features() {
+    let manifest = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
+    let line = manifest
+        .lines()
+        .find(|l| l.starts_with("jiff = "))
+        .expect("a jiff dependency");
+    assert!(line.contains("default-features = false"), "{line}");
+    assert!(
+        line.contains(r#"features = ["std", "tz-system", "tzdb-zoneinfo"]"#),
+        "review a new jiff feature for what it reads, then update this test and the README: {line}"
+    );
+}
+
 #[test]
 fn dependencies_are_exactly_the_reviewed_set() {
     let manifest = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
@@ -146,14 +163,18 @@ fn dependencies_are_exactly_the_reviewed_set() {
         .lines()
         .skip(1)
         .take_while(|l| !l.starts_with('['))
+        .filter(|l| !l.trim_start().starts_with('#'))
         .filter_map(|l| l.split('=').next())
         .map(str::trim)
         .filter(|n| !n.is_empty())
         .collect();
     names.sort_unstable();
+    // jiff is the one dependency that reads files of its own accord: to learn the system time zone
+    // it reads $TZ and $TZDIR, the /etc/localtime link and the system's zoneinfo directory. The
+    // README ("What it reads, exactly") and SECURITY.md say so; keep them true if this list changes.
     assert_eq!(
         names,
-        ["chrono", "memchr", "ratatui", "rayon", "serde", "serde_json"],
+        ["jiff", "memchr", "ratatui", "rayon", "serde", "serde_json"],
         "a new dependency is a new thing that can read, write or phone home: review it, then update \
          this list, deny.toml and the README together"
     );

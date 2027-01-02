@@ -17,8 +17,8 @@ fn scratch(name: &str) -> PathBuf {
 
 /// Yesterday (UTC), so fixture messages are always recent but never in the future.
 fn yesterday() -> String {
-    (chrono::Utc::now() - chrono::Duration::days(1))
-        .format("%Y-%m-%d")
+    (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24))
+        .strftime("%Y-%m-%d")
         .to_string()
 }
 

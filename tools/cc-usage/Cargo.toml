@@ -9,7 +9,10 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-chrono = "0.4.45"
+# Only for the system time zone's UTC offset (src/timeutil.rs). Without the defaults, which compile
+# in a copy of the time zone database: the zone comes from the system's own. tests/policy.rs pins
+# these features, and the README says what jiff reads.
+jiff = { version = "1.2.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 memchr = "2.8.3"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "underline-color", "layout-cache"] }
 rayon = "1.12.0"

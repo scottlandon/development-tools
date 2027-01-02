@@ -72,7 +72,9 @@ it through a pseudo-terminal (macOS only). The rest of this section is about `cc
 token counts, model names, timestamps, project folder names and a fast-mode yes/no flag per message.
 `tools/cc-usage/tests/policy.rs` enforces this on the production source and the dependency list, and `deny.toml` bans
 network crates. If a change needs to break one of these, the README, `SECURITY.md` and the test have to change in the
-same PR, on purpose. Filesystem access belongs in `scan.rs` and nowhere else.
+same PR, on purpose. Filesystem access belongs in `scan.rs` and nowhere else. The one exception is inside a
+dependency: jiff reads the system's time zone data (`$TZ`, `/etc/localtime`, `/usr/share/zoneinfo`) for
+`timeutil.rs`, with the features pinned by the policy test and the reads listed in the README.
 
 ## Privacy
 
