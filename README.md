@@ -13,6 +13,11 @@ Each tool lives in its own crate under [`tools/`](tools) and ships as a standalo
 | [`cc-usage`](tools/cc-usage) | A responsive terminal UI for your daily [Claude Code](https://claude.com/claude-code) token usage and API-equivalent cost: daily chart and table, per-model / per-project / per-session breakdowns, and a live tokens-per-minute graph. It re-flows to whatever size pane you run it in. |
 | [`mdview`](tools/mdview) | A terminal markdown renderer and pager: read markdown files or piped markdown with colours, syntax-highlighted code blocks, search and heading navigation. |
 
+### cc-usage
+
+Where your Claude Code tokens go, and what they would cost at API prices. It only reads the transcripts Claude Code
+already keeps on your machine. [README](tools/cc-usage/README.md)
+
 ![cc-usage showing a daily cost chart and table](tools/cc-usage/docs/daily.png)
 
 <sub>Synthetic demo data (`cc-usage --demo`), not real usage.</sub>
@@ -25,7 +30,18 @@ Four colour themes (`--theme`, or `a` / `A` in the TUI); [details](tools/cc-usag
 | **Catppuccin** | **Daylight** |
 | ![Models view in Catppuccin Mocha](tools/cc-usage/docs/catppuccin.png) | ![Daily view in Daylight, the light theme](tools/cc-usage/docs/daylight.png) |
 
-More will land here over time.
+### mdview
+
+Read markdown where you are already working: give `mdview` some files, or pipe markdown to it, and it lays them out for
+your terminal, in a full-screen pager unless it is a single document that fits on the screen.
+[README](tools/mdview/README.md)
+
+- Text wrapped to the terminal's width, and laid out again when you resize it
+- Search, jumps between headings and a table of contents
+- Syntax-highlighted code blocks, tables and clickable links
+- Dark or light theme to suit your terminal's background, and Solarized ones
+- Safe to point at a file you don't trust: control characters and escape sequences in it are shown as text, not sent
+  to your terminal
 
 ## Install
 
@@ -33,16 +49,28 @@ More will land here over time.
 find the newest release of the one you want on the
 [releases page](https://github.com/scottlandon/development-tools/releases), download the archive for your platform,
 check it against `SHA256SUMS` (or with `gh attestation verify`), unpack it, and put the binary on your `PATH`.
+If a tool has no release there yet, install it from source.
 
 **From source** with a [Rust toolchain](https://rustup.rs) (1.88 or newer; the workspace uses the 2024 edition):
 
 ```sh
-cargo install --locked --git https://github.com/scottlandon/development-tools cc-usage   # or mdview
+cargo install --locked --git https://github.com/scottlandon/development-tools cc-usage
+cargo install --locked --git https://github.com/scottlandon/development-tools mdview
 ```
 
-or from a clone: `cargo install --locked --path tools/cc-usage` (or `scripts/install.sh`, which builds in release mode
-and copies the binary to `~/.local/bin`), or `cargo run --release -p cc-usage -- --demo` to try it on synthetic data
-without installing.
+or from a clone of the repo:
+
+```sh
+cargo install --locked --path tools/cc-usage    # or tools/mdview
+scripts/install.sh cc-usage                     # or mdview: release build, copied to ~/.local/bin
+```
+
+To try one from a clone without installing it:
+
+```sh
+cargo run --release -p cc-usage -- --demo       # synthetic data
+cargo run --release -p mdview -- README.md      # this file
+```
 
 Every tool has its own README with usage, flags and details.
 
@@ -59,8 +87,9 @@ folder names and a fast-mode yes/no flag per message, writes no files, and makes
 enforce this.
 [Details and a way to verify it yourself](tools/cc-usage/README.md#what-it-reads-exactly).
 
-`mdview` reads only standard input and the files you name on its command line (and, from your terminal, your keys and
-its background colour), and writes to your terminal; it writes no files and makes no network connections.
+`mdview` reads only standard input and the files you name on its command line, a few environment variables about
+colour and the terminal, and, from the terminal itself, your keys, its size and its background colour. It writes only
+to standard output and the terminal: it creates and changes no files, and makes no network connections.
 
 ## Repository layout
 
