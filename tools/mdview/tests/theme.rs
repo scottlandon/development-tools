@@ -1,9 +1,11 @@
 //! End-to-end tests of `--theme`: the names it takes, and how `auto` asks a terminal its colour.
 #![allow(clippy::unwrap_used, reason = "tests")]
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::process::{Command, Output, Stdio};
-use std::sync::mpsc;
+// Only the pseudo-terminal tests, which need macOS's `script`, read output as it arrives.
+#[cfg(target_os = "macos")]
+use std::{io::Read, sync::mpsc};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_mdview");
