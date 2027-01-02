@@ -102,4 +102,14 @@ version disagree. Don't create the release in GitHub's web interface: that tags 
 version, so the workflow fails and leaves an empty release marked Latest. Push the tag and let the workflow create
 the release. The Release workflow first runs fmt, clippy and the tests on macOS and Linux, and generates
 `THIRD-PARTY-LICENSES.md`. It then builds the four targets and attaches the archives (binary, README, `LICENSE`,
-`THIRD-PARTY-LICENSES.md`), with `SHA256SUMS` and a signed build-provenance attestation, to a GitHub release.
+`THIRD-PARTY-LICENSES.md`), with `SHA256SUMS` and signed build-provenance attestations for both, to a GitHub release.
+
+The repository guards this:
+
+- Only maintainers can create, move or delete `*-v*` tags (a tag ruleset), and the workflow refuses a tag whose
+  commit is not on `main`.
+- The publish job runs in the `release` environment, so nothing is published until a maintainer approves it in the
+  workflow run (Actions > the run > Review deployments).
+- Releases are immutable once published: a bad release is fixed with a new version, not by replacing its files.
+- `main` takes changes only through pull requests that pass CI, and can't be force-pushed or deleted.
+- Workflows may only use actions pinned to a full commit SHA.

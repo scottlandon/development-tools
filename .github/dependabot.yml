@@ -4,6 +4,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Wait a few days after a release before proposing it, so a bad or malicious version has time to be yanked.
+    cooldown:
+      default-days: 3
     groups:
       cargo-minor-and-patch:
         update-types: [minor, patch]
@@ -11,3 +14,6 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Wait a few days after a release before proposing it, so a bad or malicious version has time to be yanked.
+    cooldown:
+      default-days: 3
