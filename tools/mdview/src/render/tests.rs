@@ -498,6 +498,82 @@ fn an_address_is_kept_where_hiding_it_would_lose_or_mislead() {
     assert_eq!(out, "https://good.example (https://evil.example)\n");
 }
 
+/// The address shown after a clickable link's words, if one is.
+fn address_after(words: &str, url: &str) -> Option<String> {
+    let out = strip(&linked(&format!("[{words}]({url})"), 200));
+    let (_, address) = out.trim_end().rsplit_once(" (")?;
+    Some(address.trim_end_matches(')').to_string())
+}
+
+#[test]
+fn words_that_pass_for_another_address_do_not_hide_the_real_one() {
+    let evil = "https://evil.example/";
+    for words in [
+        "google.com/login",
+        "google.com",
+        "https:/\u{200B}/google.com/login",
+        "https∶//google.com",
+        "https:／／google.com",
+        "WWW.google.com",
+        "www.google.com/a b",
+        "HTTPS://google.com",
+        "https:/google.com",
+        "https:\\\\google.com",
+        "`google.com`",
+        "**google**.com",
+        "user@google.com",
+        "evil.example.google.com",
+        "google.com:443",
+        // Each with a letter that only looks like the Latin one.
+        "еvil.example",
+        "evil.exаmple/",
+    ] {
+        assert_eq!(address_after(words, evil).as_deref(), Some(evil), "{words:?}");
+    }
+    // A whole address that isn't this one, though on the same host.
+    assert_eq!(
+        address_after("https://evil.example/safe", "https://evil.example/not").as_deref(),
+        Some("https://evil.example/not")
+    );
+}
+
+#[test]
+fn words_that_say_nothing_else_about_where_a_link_goes_hide_its_address() {
+    for (words, url) in [
+        ("docs", "https://example.com/docs"),
+        ("the docs, v1.2. Read them", "https://example.com/docs"),
+        ("Read this.", "https://example.com/docs"),
+        ("example.com", "https://example.com/docs"),
+        ("Example.COM/docs", "https://www.example.com/docs?x=1#y"),
+        ("example.com", "HTTPS://user@EXAMPLE.com:8443/"),
+        ("me@example.com", "mailto:me@example.com"),
+        ("note: see below", "https://example.com"),
+        ("https://example.com/docs", "https://example.com/docs"),
+        ("münchen", "https://example.com"),
+    ] {
+        assert_eq!(address_after(words, url), None, "{words:?} {url:?}");
+    }
+}
+
+#[test]
+fn the_host_of_an_address_is_found() {
+    for (address, expected) in [
+        ("https://user:pw@www.example.com:8080/path?q#f", "example.com"),
+        ("example.com/login", "example.com"),
+        ("example.com.", "example.com"),
+        ("localhost:8080/x", "localhost"),
+        ("mailto:me@example.com", "example.com"),
+        ("//example.com/x", "example.com"),
+        ("", ""),
+    ] {
+        assert_eq!(host(address), expected, "{address:?}");
+    }
+    assert_eq!(scheme("https://x"), Some(("https", "//x")));
+    assert_eq!(scheme("x.org:80/a"), None);
+    assert_eq!(scheme("1a:b"), None);
+    assert_eq!(fold("HTTPS∶／／Ex。com"), "https://ex.com");
+}
+
 #[test]
 fn nothing_in_an_address_can_break_out_of_a_hyperlink() {
     assert_eq!(
@@ -975,6 +1051,52 @@ fn the_document_cannot_send_anything_to_the_terminal() {
     // Still there to be seen.
     let out = plain("a\x1b[2Jb &#27; &#x9b;");
     assert!(out.contains("a^[[2Jb ^[ <9B>"), "{out:?}");
+}
+
+/// A right-to-left override or a zero-width space shows nothing itself, and makes what is around it
+/// read as something else.
+#[test]
+fn characters_that_reorder_or_hide_text_are_shown_wherever_they_are() {
+    let markdown = "# Head\u{202E}ing\n\npara\u{2066}graph *em\u{200F}ph* `co\u{200B}de` [li\u{202D}nk](http://x.org/a\u{200E}b) \
+                    ![al\u{2067}t](p.png) &#x202E; &#8203; note[^a\u{061C}b]\n\n\
+                    ```rust\nlet access = \"user\u{202E} // admin\u{2069}\";\n```\n\n\
+                    | ce\u{FEFF}ll |\n|---|\n| b\u{2060}ody |\n\n> quo\u{202C}te\n\n- it\u{E0041}em\n\n\
+                    <b\u{202B}>\n\n[^a\u{061C}b]: foot\u{2068}note\n";
+    let hidden = |out: &str| {
+        out.chars()
+            .filter(|&c| crate::sanitize::is_invisible(c))
+            .collect::<String>()
+    };
+    for (out, what) in [
+        (ansi_at(markdown, 200), "coloured"),
+        (linked(markdown, 200), "with links"),
+        (bare(markdown, 200), "plain"),
+        (ansi_at(markdown, NARROW), "narrow"),
+    ] {
+        assert_eq!(hidden(&out), "", "{what}: {out:?}");
+    }
+    let out = bare(markdown, 200);
+    for shown in [
+        "Head<U+202E>ing",
+        "para<U+2066>graph em<U+200F>ph `co<U+200B>de` li<U+202D>nk (http://x.org/a<U+200E>b)",
+        "[image: al<U+2067>t]",
+        "<U+202E> <U+200B> note[^a<U+061C>b]",
+        "let access = \"user<U+202E> // admin<U+2069>\";",
+        "ce<U+FEFF>ll",
+        "b<U+2060>ody",
+        "quo<U+202C>te",
+        "it<U+E0041>em",
+        "<b<U+202B>>",
+        "[^a<U+061C>b]: foot<U+2068>note",
+    ] {
+        assert!(out.contains(shown), "{shown:?} not in {out:?}");
+    }
+    // Counted at the width it is shown at.
+    for line in ansi_at(markdown, NARROW).lines().filter(|l| !l.contains("access")) {
+        assert!(visible_width(line) <= NARROW, "{line:?}");
+    }
+    // An emoji made of several keeps the joiners that make it one.
+    assert_eq!(plain("👩\u{200D}🚀 می\u{200C}خواهم"), "👩\u{200D}🚀 می\u{200C}خواهم\n");
 }
 
 #[test]

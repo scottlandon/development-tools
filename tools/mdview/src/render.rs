@@ -652,7 +652,7 @@ impl Renderer {
             }
             self.close_link(out)?;
             // Words that look like an address, but not this one, would mislead.
-            !says_where && (link.text.contains("://") || link.text.starts_with("www."))
+            !says_where && misleads(&link.text, &link.url)
         } else {
             !says_where
         };
@@ -869,6 +869,71 @@ fn is_line_break(html: &str) -> bool {
                 .trim_end()
                 .eq_ignore_ascii_case("br")
         })
+}
+
+/// Whether a link's `words` could be taken for an address other than `url`, where it really goes.
+///
+/// They could if they are written as one: with a scheme, or starting `www.`, or as a single word
+/// with a dot inside it, like `example.com/login`. Then only words that name the very host the
+/// link goes to are let be, and not even those if they have a scheme or `www.`, since then they
+/// spell out a whole address that isn't this one. Anything but ASCII in such words misleads too:
+/// there is no telling `exаmple.com` with a Cyrillic `а` from the real thing by looking.
+fn misleads(words: &str, url: &str) -> bool {
+    let words = fold(words);
+    let words = words.trim();
+    if words.contains("://")
+        || words.starts_with("www.")
+        || scheme(words).is_some_and(|(_, rest)| rest.starts_with('/'))
+    {
+        return true;
+    }
+    let dotted = words
+        .split('.')
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|pair| pair[0].ends_with(char::is_alphanumeric) && pair[1].starts_with(char::is_alphanumeric));
+    let one_word = !words.contains(char::is_whitespace);
+    one_word && dotted && (!words.is_ascii() || host(words) != host(&fold(url)))
+}
+
+/// `text` in lower case, with the look-alikes of the characters that give an address its shape
+/// turned into them: the colons, slashes and full stops of other scripts and of mathematics.
+fn fold(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '∶' | '꞉' | '﹕' | '：' | 'ː' | '։' | '׃' | '︰' => ':',
+            '⁄' | '∕' | '／' | '⧸' | '\\' => '/',
+            '。' | '．' | '｡' | '․' => '.',
+            _ => c,
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The scheme `address` starts with and what follows its colon, if it has one. `localhost:8080`
+/// hasn't: that is a port.
+fn scheme(address: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = address.split_once(':')?;
+    let named = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+    let port = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let is_port = !port.is_empty() && port.chars().all(|c| c.is_ascii_digit());
+    (named && !is_port).then_some((scheme, rest))
+}
+
+/// The host that `address`, already folded, names, without any `www.`: what is left of
+/// `https://user@www.example.com:8080/path` is `example.com`.
+fn host(address: &str) -> &str {
+    let rest = scheme(address).map_or(address, |(_, rest)| rest);
+    let authority = rest
+        .trim_start_matches('/')
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    let host = host.split(':').next().unwrap_or_default();
+    let host = host.trim_end_matches('.');
+    host.strip_prefix("www.").unwrap_or(host)
 }
 
 /// `url` as it goes in a hyperlink, or nothing if it shouldn't be clickable.
