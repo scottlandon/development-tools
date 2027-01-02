@@ -43,6 +43,12 @@ your terminal, in a full-screen pager unless it is a single document that fits o
 - Safe to point at a file you don't trust: control characters and escape sequences in it are shown as text, not sent
   to your terminal
 
+| **Pager**, dark theme | **Search**, light theme |
+|---|---|
+| ![mdview paging a demo document in the dark theme](tools/mdview/docs/pager.png) | ![mdview highlighting a search match in the light theme](tools/mdview/docs/search.png) |
+
+<sub>An invented demo document ([`tools/mdview/docs/demo.md`](tools/mdview/docs/demo.md)).</sub>
+
 ## Install
 
 **Prebuilt binary** (macOS and Linux, Apple silicon / Intel / arm64 / x86-64): each tool is released separately, so
