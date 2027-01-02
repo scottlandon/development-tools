@@ -4,9 +4,9 @@
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 // Only the pseudo-terminal tests, which need macOS's `script`, read output as it arrives.
+use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
 use std::{io::Read, sync::mpsc};
-use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_mdview");
 const DOCUMENT: &str = "# Title\n\nSome `code`.\n\n---\n";
