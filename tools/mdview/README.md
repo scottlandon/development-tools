@@ -14,7 +14,8 @@ You need macOS or Linux. Windows is not supported.
 **Prebuilt binary.** Download the archive for your platform from the newest `mdview` release on the
 [releases page](https://github.com/scottlandon/development-tools/releases)
 (`aarch64-apple-darwin` = Apple silicon, `x86_64-apple-darwin` = Intel Mac, and the two `linux-musl`
-builds for x86-64 and arm64 Linux). Check it against `SHA256SUMS`, unpack, and put `mdview` on your `PATH`:
+builds for x86-64 and arm64 Linux). If there is no `mdview` release there yet, install from source, below. Check the
+download against `SHA256SUMS`, unpack, and put `mdview` on your `PATH`:
 
 ```sh
 shasum -a 256 -c --ignore-missing SHA256SUMS
@@ -37,35 +38,83 @@ cargo install --locked --git https://github.com/scottlandon/development-tools md
 cargo install --locked --path tools/mdview
 ```
 
-## Usage
+## Quick start
 
 ```sh
-mdview README.md                                # a file
-mdview README.md CONTRIBUTING.md                # several: :n and :p move between them
-cat README.md | mdview                          # standard input
+mdview README.md                  # read a file
+mdview *.md                       # several: :n and :p move between them
+git show HEAD:README.md | mdview  # markdown from a pipe
+mdview --follow notes.md          # keep it up to date while you edit
+mdview --theme=light README.md    # if auto picks the wrong theme
+```
+
+| Key | Action |
+|-----|--------|
+| `Space` / `b` | Down / up one screen (`j` / `k` move a line) |
+| `/text` | Search; then `Enter` |
+| `n` / `N` | Next / previous match |
+| `]` / `[` | Next / previous heading |
+| `t` | Table of contents |
+| `h` | Help, with all the keys |
+| `q` | Quit |
+
+## Features
+
+- A full-screen [pager](#the-pager) with [search](#searching), heading jumps and a table of contents, which can
+  [follow a file](#following-a-file) as it is written; or plain printing, into a pipe or a file
+- Word wrapping to the terminal's width, which the pager follows when you resize the window. Continuation lines
+  stay indented under their list item and keep a quotation's `│`; CJK characters and emoji count as two columns
+- Headings shown as text, without their `#` marks and in the case you wrote them, told apart by style: levels one
+  and two are bold and coloured with a `═` or `─` rule beneath, three is bold and coloured, four bold, five bold
+  italic, and six grey italic. Without colour, levels three to six keep their `#` marks
+- **Bold**, *italic*, ~~strikethrough~~ and `inline code`
+- Syntax-highlighted fenced code blocks, for any language in
+  [syntect](https://github.com/trishume/syntect)'s default set (Rust, Python, JavaScript, Go, Bash, JSON, YAML, SQL,
+  C/C++ and more); other languages are shown as plain text
+- Ordered and unordered lists, nested, and task lists (☑ / ☐)
+- Blockquotes with a `│` prefix
+- Tables in box-drawing borders, with aligned columns (`:---`, `:---:`, `---:`) and a bold header. A table that
+  doesn't fit has its widest columns narrowed and cells cut short with `…`, one line per row
+- Clickable [links](#links). Images are labelled `[image: alternative text] (url)`; with clickable links on, the
+  label of a web image is itself the link and the address is left out
+- Footnotes, shown as `[^1]` with their definitions where you wrote them
+- Horizontal rules
+- YAML (`---`) or TOML (`+++`) front matter at the start of a document is hidden
+- Dark and light [themes](#themes), picked to suit the terminal's background, and Solarized ones
+- Safe to point at a file you don't trust: control characters and escape sequences in the document, including ones
+  written as entities such as `&#27;`, are shown as text (`^[`, `^G`, `<9B>`) instead of reaching your terminal
+
+## Usage
+
+```
+mdview [OPTIONS] [FILE...]
+COMMAND | mdview [OPTIONS]
+```
+
+### Options
+
+| Option | Meaning |
+|--------|---------|
+| `--color=auto\|always\|never` | `auto` (default) colours only when standard output is a terminal and `NO_COLOR` is unset or empty. Without colour there are no escape sequences at all, and the layout is the same, except that headings of levels three to six keep their `#` marks. `always` wins over `NO_COLOR`. |
+| `--links=auto\|always\|never` | Clickable links; see [Links](#links). |
+| `--theme=NAME` | `auto` (default), `dark`, `light`, `solarized-dark` or `solarized-light`; see [Themes](#themes). The `MDVIEW_THEME` environment variable sets it too; the flag wins. |
+| `--pager` | Use the pager even for a document that fits on the screen. |
+| `-P`, `--no-pager` | Never use the pager: print and exit. |
+| `--follow` | Watch a file and show it again when it changes; see [Following a file](#following-a-file). |
+| `--mouse` | Let the wheel scroll the pager; see [Mouse](#mouse). |
+| `-h`, `--help` / `-V`, `--version` | Print help or the version. |
+
+A value can also be given as the next argument (`--color never`). An unknown option or value, in `MDVIEW_THEME` too,
+is an error (exit status 2).
+
+### Files and pipes
+
+```sh
+mdview README.md CONTRIBUTING.md                # several files
 curl -sL URL | mdview intro.md - outro.md       # - is standard input, among files
-mdview --theme=solarized-dark README.md
 mdview README.md > out.txt                      # not a terminal: print plain text, no pager
 mdview --color=always README.md | less -R       # keep the colours through a pipe
 ```
-
-### The pager
-
-In a terminal, mdview opens a full-screen pager, unless there is a single input that fits on the screen, which it
-prints and leaves (like `less -F`). `--pager` opens the pager anyway, and `--no-pager` (`-P`) never does.
-
-`Ctrl-Z` suspends the pager, and `fg` brings it back. The pager also puts the terminal back before it exits on
-`SIGHUP`, `SIGINT`, `SIGQUIT` or `SIGTERM` (from `kill`, or closing the window), with the usual status of 128 plus the
-signal's number. One that can't manage it within two seconds is killed regardless.
-
-### Following a file
-
-`mdview --follow notes.md` opens the pager and shows the file again whenever it is written to, checking its size and
-modification time twice a second. Your place is kept; at the end of the file, you stay at the end. If the file goes
-away, as it may for a moment while an editor saves it, the last text stays up until it is back. With several files, the
-one on screen is the one watched. It needs regular files and a terminal: standard input can't be followed.
-
-### Files
 
 Files are opened for reading only. With no file, or for `-`, mdview reads standard input; `--` ends the options, for a
 file whose name starts with `-`.
@@ -80,60 +129,15 @@ input has no such line.
 
 Printed text is wrapped to the terminal's width, or to 80 columns if there is no terminal at all.
 
-### Options
+### The pager
 
-| Option | Meaning |
-|--------|---------|
-| `--color=auto\|always\|never` | `auto` (default) colours only when standard output is a terminal and `NO_COLOR` is unset or empty. Without colour there are no escape sequences at all, and the layout is the same, except that headings of levels three to six keep their `#` marks. `always` wins over `NO_COLOR`. |
-| `--links=auto\|always\|never` | Clickable links ([OSC 8](https://gist.github.com/egmontkob/eb114294efbcd5adb1944c9f3cb5feda)). Needs colour. |
-| `--theme=NAME` | `auto` (default), `dark`, `light`, `solarized-dark` or `solarized-light`; see [Themes](#themes). The `MDVIEW_THEME` environment variable sets it too; the flag wins. |
-| `--pager` | Use the pager even for a document that fits on the screen. |
-| `-P`, `--no-pager` | Never use the pager: print and exit. |
-| `--follow` | Watch a file and show it again when it changes; see [Following a file](#following-a-file). |
-| `--mouse` | Let the wheel scroll the pager; see [Mouse](#mouse). |
-| `-h`, `--help` / `-V`, `--version` | Print help or the version. |
+In a terminal, mdview opens a full-screen pager, unless there is a single input that fits on the screen, which it
+prints and leaves (like `less -F`). `--pager` opens the pager anyway, as does `--follow`, and `--no-pager` (`-P`)
+never does. When standard output isn't a terminal, mdview always prints.
 
-A value can also be given as the next argument (`--color never`). An unknown option or value is an error (exit
-status 2).
-
-### Themes
-
-| Theme | Colours |
-|-------|---------|
-| `dark` | Your terminal's own bright colours, for a dark background |
-| `light` | Darker shades from the 256-colour table, for a light background |
-| `solarized-dark`, `solarized-light` | [Solarized](https://ethanschoonover.com/solarized/)'s exact colours, code blocks included. They need a terminal with 24-bit colour, and leave the background and the ordinary text as your terminal has them |
-| `auto` (default) | `dark` or `light`, whichever suits your terminal's background |
-
-`auto` never picks a Solarized theme: name it to use it.
-
-To choose, `auto` goes by the first of these that answers:
-
-1. The terminal, asked for its background colour (OSC 11). A light colour gets `light`. mdview waits at most about
-   a fifth of a second, and most terminals answer at once, whether or not they know the question.
-2. The `COLORFGBG` environment variable, which some terminals set (`foreground;background`): a background of 7 or
-   9–15 is light, 0–6 or 8 dark.
-3. Otherwise, `dark`.
-
-The terminal isn't asked if it is `TERM=dumb` or the Linux console, if mdview is a background job, or if you have
-already typed something it hasn't read (which would otherwise be lost); steps 2 and 3 still apply. When output isn't a
-terminal or colour is off, nothing is looked at and `auto` means `dark`, so `mdview --color=always … | less -R` is
-dark unless you say otherwise. Inside tmux or screen the answer depends on the multiplexer.
-
-If `auto` gets it wrong, name the theme: `--theme=light`, or `export MDVIEW_THEME=light` in your shell's startup file.
-
-### Links
-
-With clickable links on, a link's words are underlined and clickable and its address is left out. The address is
-still shown, as `words (url)`:
-
-- when links are off: output that isn't a terminal, no colour, or `--links=never`
-- in terminals that would silently drop the link, which `auto` recognises: macOS Terminal.app, the Linux console,
-  `TERM=dumb`, and inside tmux or screen. If your multiplexer passes OSC 8 through, use `--links=always`
-- for anything that isn't an `http`, `https` or `mailto` address, such as a relative path or `#anchor`
-- when the words look like an address that differs from where the link really goes
-
-An unrecognised terminal without OSC 8 support would show only the words; `--links=never` brings the addresses back.
+`Ctrl-Z` suspends the pager, and `fg` brings it back. The pager also puts the terminal back before it exits on
+`SIGHUP`, `SIGINT`, `SIGQUIT` or `SIGTERM` (from `kill`, or closing the window), with the usual status of 128 plus the
+signal's number. One that can't manage it within two seconds is killed regardless.
 
 ### Pager keys
 
@@ -149,11 +153,11 @@ An unrecognised terminal without OSC 8 support would show only the words; `--lin
 | `<` / `>`, `←` / `→` | Scroll long code lines sideways |
 | `/text` / `?text` | Search forward / backward; see [Searching](#searching) |
 | `n` / `N` | Repeat the search, the same way / the other way |
-| `Esc` | Stop highlighting matches |
+| `Esc` | Forget the search and stop highlighting its matches |
 | `]` / `[` | Next / previous heading |
-| `t` or `:toc` | Table of contents: `j` / `k` or arrows choose, `Enter` jumps, `Esc` or `q` closes |
+| `t` or `:toc` | Table of contents: movement keys choose, `Enter` jumps, `Esc`, `q` or `t` closes |
 | `:n` / `:p` | Next / previous file |
-| `h`, `F1` | Help (`q` or `Esc` closes it) |
+| `h`, `F1` | Help (`q`, `Esc`, `h` or `F1` closes it) |
 | `Ctrl-Z` | Suspend; `fg` comes back |
 | `q`, `Ctrl-C` | Quit |
 | `:` or `;` | Open the command line: `n`, `p`, `toc`, `q` (or `quit`), then `Enter`; `Esc` cancels |
@@ -175,28 +179,57 @@ away from the terminal: selecting text and clicking links then usually need `Shi
 Terminal.app and iTerm2). Many terminals turn the wheel into arrow keys in full-screen programs anyway, so it may
 scroll without the option.
 
-## Features
+### Following a file
 
-- Word wrapping to the terminal's width, which the pager follows when you resize the window. Continuation lines
-  stay indented under their list item and keep a quotation's `│`; CJK characters and emoji count as two columns
-- Headings shown as text, without their `#` marks and in the case you wrote them, told apart by style: levels one
-  and two are bold and coloured with a `═` or `─` rule beneath, three is bold and coloured, four bold, five bold
-  italic, and six grey italic. Without colour, levels three to six keep their `#` marks
-- **Bold**, *italic*, ~~strikethrough~~ and `inline code`
-- Syntax-highlighted fenced code blocks, for any language in
-  [syntect](https://github.com/trishume/syntect)'s default set (Rust, Python, JavaScript, Go, Bash, JSON, YAML, SQL,
-  C/C++ and more); other languages are shown as plain text
-- Ordered and unordered lists, nested, and task lists (☑ / ☐)
-- Blockquotes with a `│` prefix
-- Tables in box-drawing borders, with aligned columns (`:---`, `:---:`, `---:`) and a bold header. A table that
-  doesn't fit has its widest columns narrowed and cells cut short with `…`, one line per row
-- Clickable links, and images as `[image: alternative text] (url)`
-- Footnotes, shown as `[^1]` with their definitions where you wrote them
-- Horizontal rules
-- YAML (`---`) or TOML (`+++`) front matter at the start of a document is hidden
-- Dark and light themes, picked to suit the terminal's background, and Solarized ones
-- Safe to point at a file you don't trust: control characters and escape sequences in the document, including ones
-  written as entities such as `&#27;`, are shown as text (`^[`, `^G`, `<9B>`) instead of reaching your terminal
+`mdview --follow notes.md` opens the pager and shows the file again whenever it is written to, checking its size and
+modification time twice a second. Your place is kept; at the end of the file, you stay at the end. If the file goes
+away, as it may for a moment while an editor saves it, the last text stays up until it is back. With several files, the
+one on screen is the one watched. It needs regular files and a terminal: standard input can't be followed, and
+`--no-pager` can't be given with it.
+
+### Links
+
+Clickable links use [OSC 8](https://gist.github.com/egmontkob/eb114294efbcd5adb1944c9f3cb5feda) and need colour.
+`--links=always` or `never` overrides the choice `auto` makes. With them on, a link's words are underlined and
+clickable and its address is left out. The address is still shown, as `words (url)`:
+
+- when links are off: output that isn't a terminal, no colour, or `--links=never`
+- in terminals that would silently drop the link, which `auto` recognises: macOS Terminal.app, the Linux console,
+  `TERM=dumb`, and inside tmux or screen. If your multiplexer passes OSC 8 through, use `--links=always`
+- for anything that isn't an `http`, `https` or `mailto` address, such as a relative path or `#anchor`
+- when the words look like an address that differs from where the link really goes
+
+An unrecognised terminal without OSC 8 support would show only the words; `--links=never` brings the addresses back.
+
+### Themes
+
+| Theme | Colours |
+|-------|---------|
+| `dark` | Your terminal's own bright colours, for a dark background |
+| `light` | Darker shades from the 256-colour table, for a light background |
+| `solarized-dark`, `solarized-light` | [Solarized](https://ethanschoonover.com/solarized/)'s exact colours, code blocks included. They leave the background and the ordinary text as your terminal has them |
+| `auto` (default) | `dark` or `light`, whichever suits your terminal's background |
+
+Code is highlighted in 24-bit colour in every theme. The Solarized themes use it for everything else too, so they need
+a terminal that has it.
+
+`auto` never picks a Solarized theme: name it to use it.
+
+To choose, `auto` goes by the first of these that answers:
+
+1. The terminal, asked for its background colour (OSC 11). A light colour gets `light`. Most terminals answer at once,
+   whether or not they know the question. For one that says nothing, mdview gives up after about a fifth of a second;
+   a read already under way can stretch that to about 0.3 s.
+2. The `COLORFGBG` environment variable, which some terminals set (`foreground;background`): a background of 7 or
+   9–15 is light, 0–6 or 8 dark.
+3. Otherwise, `dark`.
+
+The terminal isn't asked if it is `TERM=dumb` or the Linux console, if mdview is a background job, or if you have
+already typed something it hasn't read (which would otherwise be lost); steps 2 and 3 still apply. When output isn't a
+terminal or colour is off, nothing is looked at and `auto` means `dark`, so `mdview --color=always … | less -R` is
+dark unless you say otherwise. Inside tmux or screen the answer depends on the multiplexer.
+
+If `auto` gets it wrong, name the theme: `--theme=light`, or `export MDVIEW_THEME=light` in your shell's startup file.
 
 ## Limitations
 
