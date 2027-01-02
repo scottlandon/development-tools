@@ -224,6 +224,60 @@ fn a_missing_file_or_a_directory_is_reported_and_the_rest_shown() {
     }
 }
 
+/// A pipe nobody writes to and a link to `/dev/zero`, as `mdview *` might come across them.
+#[test]
+fn what_is_not_a_regular_file_is_reported_and_the_rest_shown() {
+    let dir = std::env::temp_dir().join(format!("mdview-cli-special-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let (pipe, zero, good) = (path("pipe.md"), path("zero.md"), path("good.md"));
+    assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+    std::fs::write(&good, "# Good\n").unwrap();
+
+    // Standard input is closed at once by `run`, so only the named pipe could be waited on.
+    let (done, result) = std::sync::mpsc::channel();
+    let args = [pipe.clone(), zero.clone(), good];
+    std::thread::spawn(move || done.send(run(&[&args[0], &args[1], &args[2]], "")));
+    let out = result.recv_timeout(std::time::Duration::from_secs(20));
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = out.expect("mdview came back");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let error = stderr(&out);
+    assert!(
+        error.contains(&format!("mdview: {pipe}: not a regular file")),
+        "{error}"
+    );
+    assert!(
+        error.contains(&format!("mdview: {zero}: not a regular file")),
+        "{error}"
+    );
+    assert!(stdout(&out).contains("Good\n═"), "{out:?}");
+}
+
+/// `mdview <(command)` names a pipe too, but one that was asked for.
+#[test]
+fn a_pipe_the_shell_made_is_still_read() {
+    for name in ["/dev/stdin", "/dev/fd/0"] {
+        let out = run(&[name], "# Piped\n");
+        assert!(out.status.success(), "{name}: {out:?}");
+        assert!(stdout(&out).contains("Piped\n═"), "{name}: {out:?}");
+    }
+}
+
+#[test]
+fn standard_input_without_an_end_is_given_up_on() {
+    // A byte more than is read of any one input.
+    let endless = "a".repeat(64 * 1024 * 1024 + 1);
+    let out = run(&[], &endless);
+    assert_eq!(out.status.code(), Some(1), "{:?}", out.status);
+    assert_eq!(stdout(&out), "");
+    assert_eq!(
+        stderr(&out),
+        "mdview: standard input: is longer than 64 MiB, the most mdview reads\n"
+    );
+}
+
 /// What a terminal of `rows` by `cols` shows when `sh` runs `command` in it and `keys` are typed,
 /// each given time to arrive on its own. `command` must leave the shell to report on the terminal
 /// afterwards. The flag says whether it all ended of its own accord and successfully.
