@@ -278,6 +278,72 @@ fn standard_input_without_an_end_is_given_up_on() {
     );
 }
 
+/// Runs BIN with `args` where there is no terminal to be found: in a session of its own, so
+/// without `/dev/tty`, and with nothing but pipes to read and write. Returns what it did, and what
+/// it ran `tput` with, `tput` being a stand-in that is first on its `PATH`.
+///
+/// Leaving the session takes `setsid`, which Rust's `Command` reaches only through `unsafe`, so
+/// perl does it: it is on macOS, and on anything that has git.
+fn run_without_a_terminal(name: &str, args: &[&str]) -> (Output, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("mdview-cli-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tput, log) = (dir.join("tput"), dir.join("ran"));
+    std::fs::write(&tput, "#!/bin/sh\necho \"$*\" >> \"$TPUT_LOG\"\necho 80\n").unwrap();
+    std::fs::set_permissions(&tput, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", dir.display());
+    // What this test rests on: the stand-in is the `tput` that would be run.
+    let found = Command::new("/bin/sh")
+        .args(["-c", "tput cols"])
+        .env("PATH", &path)
+        .env("TPUT_LOG", &log)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&found.stdout), "80\n", "{found:?}");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "cols\n");
+    std::fs::remove_file(&log).unwrap();
+
+    let out = Command::new("/usr/bin/perl")
+        .args([
+            "-MPOSIX",
+            "-e",
+            "setsid() != -1 or die qq(setsid: $!); exec @ARGV or die qq(exec: $!)",
+        ])
+        .arg(BIN)
+        .args(args)
+        .env_clear()
+        .env("PATH", &path)
+        .env("TPUT_LOG", &log)
+        .env("HOME", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let ran = std::fs::read_to_string(&log).unwrap_or_default();
+    std::fs::remove_dir_all(&dir).unwrap();
+    (out, ran)
+}
+
+/// The terminal library, asked for a size where there is no terminal, runs `tput` from `PATH`.
+#[test]
+fn no_other_program_is_run_to_find_the_width() {
+    for args in [&[FIXTURE][..], &["-P", FIXTURE], &["--pager", FIXTURE]] {
+        let (out, ran) = run_without_a_terminal("tput", args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert_eq!(ran, "", "{args:?} ran tput");
+        // Eighty columns, when nothing says otherwise.
+        let text = stdout(&out);
+        assert!(text.contains("Welcome to mdview"), "{args:?}: {text}");
+        let widest = text.lines().map(|line| line.chars().count()).max();
+        assert!(
+            widest.is_some_and(|width| (60..=80).contains(&width)),
+            "{args:?}: {widest:?}"
+        );
+    }
+}
+
 /// What a terminal of `rows` by `cols` shows when `sh` runs `command` in it and `keys` are typed,
 /// each given time to arrive on its own. `command` must leave the shell to report on the terminal
 /// afterwards. The flag says whether it all ended of its own accord and successfully.

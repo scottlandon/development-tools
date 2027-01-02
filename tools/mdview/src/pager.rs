@@ -13,7 +13,7 @@ use crossterm::event::{
 };
 use crossterm::style::{Attribute, SetAttribute};
 use crossterm::terminal::{
-    self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use crossterm::{execute, queue};
 use std::borrow::Cow;
@@ -360,7 +360,7 @@ impl Pager {
 
             if stale {
                 // Refresh size before drawing to handle terminal resizes
-                if let Ok((width, height)) = terminal::size() {
+                if let Some((width, height)) = crate::screen::size() {
                     self.resize(width, height)?;
                 }
                 self.draw(out)?;

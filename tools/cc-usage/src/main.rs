@@ -20,7 +20,7 @@ use ratatui_crossterm::crossterm::execute;
 use ratatui_crossterm::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use std::io::{Stdout, stdout};
+use std::io::{IsTerminal, Stdout, stdout};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -159,6 +159,13 @@ fn main() -> ExitCode {
         };
         print!("{}", report::render(&ds, args.days.max(1), timeutil::today()));
         return ExitCode::SUCCESS;
+    }
+
+    // The display is drawn on standard output and sized to it. Without a terminal there, the
+    // terminal library would go looking for the size by running `tput`, and cc-usage runs nothing.
+    if !std::io::stdout().is_terminal() {
+        eprintln!("cc-usage: standard output is not a terminal; use --print for a plain-text report");
+        return ExitCode::FAILURE;
     }
 
     let mut app = App::new(args.range);
