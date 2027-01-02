@@ -126,6 +126,8 @@ jobs:
           mkdir "$name"
           cp "target/$TARGET/release/$TOOL" LICENSE THIRD-PARTY-LICENSES.md "$name/"
           cp "tools/$TOOL/README.md" "$name/"
+          # Notices for embedded data that cargo-about can't see, for the tools that have any.
+          if [ -f "tools/$TOOL/NOTICES.md" ]; then cp "tools/$TOOL/NOTICES.md" "$name/"; fi
           tar czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

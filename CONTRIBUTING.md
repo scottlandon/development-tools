@@ -62,6 +62,9 @@ it through a pseudo-terminal (macOS only). The rest of this section is about `cc
   cargo-about from `about.toml`, so keep its `accepted` list in sync with `deny.toml`'s `[licenses].allow`.
   To preview it: `cargo install --locked --features cli cargo-about@0.9.3`, then
   `cargo about generate --locked -c about.toml -m tools/<name>/Cargo.toml -o THIRD-PARTY-LICENSES.md about.hbs`.
+  cargo-about only sees crates. Notices for anything else compiled into a binary go in `tools/<name>/NOTICES.md`,
+  which the release archive includes; check `mdview`'s, for syntect's syntax definitions and themes, when upgrading
+  syntect.
 - New tool: `cargo new tools/<name>`, inherit the shared package fields with `edition.workspace = true`
   and friends (all but `version`: each tool has its own), add `[lints]` with `workspace = true`, a README and a row
   in the root README.
@@ -104,7 +107,8 @@ version disagree. Don't create the release in GitHub's web interface: that tags 
 version, so the workflow fails and leaves an empty release marked Latest. Push the tag and let the workflow create
 the release. The Release workflow first runs fmt, clippy and the tests on macOS and Linux, and generates
 `THIRD-PARTY-LICENSES.md`. It then builds the four targets and attaches the archives (binary, README, `LICENSE`,
-`THIRD-PARTY-LICENSES.md`), with `SHA256SUMS` and signed build-provenance attestations for both, to a GitHub release.
+`THIRD-PARTY-LICENSES.md`, and `NOTICES.md` if the tool has one), with `SHA256SUMS` and signed build-provenance
+attestations for both, to a GitHub release.
 
 The repository guards this:
 
