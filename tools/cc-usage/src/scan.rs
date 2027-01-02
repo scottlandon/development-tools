@@ -148,11 +148,11 @@ pub fn parse_chunk(buf: &[u8], entry: &mut FileEntry) -> usize {
         if let Some(cc) = usage.cache_creation {
             let e5 = cc.ephemeral_5m_input_tokens.unwrap_or(0);
             let e1 = cc.ephemeral_1h_input_tokens.unwrap_or(0);
-            if e5 + e1 > 0 {
+            if e5 > 0 || e1 > 0 {
                 (cw5, cw1) = (e5, e1);
             }
         }
-        if i + o + cr + cw5 + cw1 == 0 {
+        if [i, o, cr, cw5, cw1] == [0; 5] {
             continue;
         }
         if entry.label.is_none() {
@@ -452,6 +452,18 @@ mod tests {
         assert_eq!(e.models, ["claude-x^[[31m<9B>2J^?"], "spelled out, and still one model");
         assert_eq!(e.recs.iter().map(|r| r.model).collect::<Vec<_>>(), [0, 0]);
         assert_eq!(e.label.as_deref(), Some("pro^[]0;t^Gj"));
+    }
+
+    /// Counts are whatever the file says; adding them up must not be what fails.
+    #[test]
+    fn counts_too_large_to_add_are_still_counted() {
+        let l = r#"{"timestamp":"2026-11-05T10:00:00Z","message":{"id":"a","model":"claude-opus-5-5","usage":{"input_tokens":18446744073709551615,"output_tokens":1,"cache_creation_input_tokens":7,"cache_creation":{"ephemeral_5m_input_tokens":18446744073709551615,"ephemeral_1h_input_tokens":1}}}}"#;
+        let mut e = FileEntry::default();
+        parse_chunk(format!("{l}\n").as_bytes(), &mut e);
+        let [r] = e.recs.as_slice() else {
+            panic!("one record, not {}", e.recs.len());
+        };
+        assert_eq!((r.i, r.o, r.cw5, r.cw1), (u32::MAX, 1, u32::MAX, 1));
     }
 
     #[test]
