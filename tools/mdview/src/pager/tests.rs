@@ -745,6 +745,36 @@ fn an_unknown_command_and_a_notice_show_in_the_status_bar() {
     assert!(screen(&p).contains("unknown command: wq"));
 }
 
+/// A terminal reports pasted C1 characters as keys, and what is typed is shown back to it.
+#[test]
+fn control_characters_are_neither_taken_as_typed_nor_echoed() {
+    let mut p = pager();
+    type_in(&mut p, "/a\u{9b}2J\u{7f}\u{1b}b");
+    assert_eq!(p.input, "a2Jb");
+    assert!(screen(&p).contains("/a2Jb"));
+
+    // However one got there, it is spelled out.
+    p.input = "a\x1b]0;PWN\x07\u{9b}".to_string();
+    assert!(screen(&p).contains("/a^[]0;PWN^G<9B>\x1b["), "{:?}", screen(&p));
+    assert!(press(&mut p, KeyCode::Enter).is_continue());
+    assert!(
+        screen(&p).contains("pattern not found: a^[]0;PWN^G<9B>\x1b["),
+        "{:?}",
+        screen(&p)
+    );
+
+    type_in(&mut p, ":");
+    p.input = "w\x1b[2J".to_string();
+    assert!(press(&mut p, KeyCode::Enter).is_continue());
+    assert!(screen(&p).contains("unknown command: w^[[2J\x1b["), "{:?}", screen(&p));
+
+    let mut p = showing(5, vec![piped("one\na\x07b\n")]);
+    type_in(&mut p, "/");
+    p.input = "a\x07b".to_string();
+    assert!(press(&mut p, KeyCode::Enter).is_continue());
+    assert!(screen(&p).contains("/a^Gb  line 1 of 1"), "{:?}", screen(&p));
+}
+
 /// Runs the event loop on the given events, and after them on none until it stops.
 fn run_on(pager: &mut Pager, received: &Received, events: Vec<TermEvent>, then: impl Fn(&Received)) -> Pause {
     let mut events = events.into_iter();
