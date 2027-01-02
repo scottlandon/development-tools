@@ -30,9 +30,9 @@ tar xzf mdview-*-aarch64-apple-darwin.tar.gz
 mkdir -p ~/.local/bin && install -m 755 mdview-*/mdview ~/.local/bin/
 ```
 
-Each archive holds the binary, this README, `LICENSE` and `THIRD-PARTY-LICENSES.md` (the licence notices of the crates
-compiled into it), and carries a signed build-provenance attestation, so you can check it was built by this repo's
-release workflow from the tagged source: `gh attestation verify <archive> --repo scottlandon/development-tools`.
+Each archive holds the binary, this README, `LICENSE`, `THIRD-PARTY-LICENSES.md` (the licence notices of the crates
+compiled into it) and `NOTICES.md` (those of the syntax definitions and themes), and carries a signed build-provenance
+attestation, so you can check it was built by this repo's release workflow from the tagged source: `gh attestation verify <archive> --repo scottlandon/development-tools`.
 
 If you download in a browser on macOS, Gatekeeper quarantines the unsigned binary; clear it with
 `xattr -d com.apple.quarantine ~/.local/bin/mdview` (downloads via `curl` or `gh` aren't affected).

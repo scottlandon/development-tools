@@ -142,4 +142,5 @@ problems privately, as described in [SECURITY.md](SECURITY.md).
 
 [MIT](LICENSE) © 2026 Scott Landon
 
-Release binaries include `THIRD-PARTY-LICENSES.md` for the crates compiled into them.
+Release binaries include `THIRD-PARTY-LICENSES.md` for the crates compiled into them, and `mdview`'s also
+[`NOTICES.md`](tools/mdview/NOTICES.md) for its syntax definitions and themes.
