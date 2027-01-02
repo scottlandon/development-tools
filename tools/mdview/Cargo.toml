@@ -1,0 +1,28 @@
+[package]
+name = "mdview"
+description = "Terminal markdown renderer and pager"
+# mdview is versioned on its own; the workspace version belongs to cc-usage's release history.
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# use-dev-tty: read keys from /dev/tty with select(2). The default mio/kqueue reader cannot watch
+# a tty on macOS, which is what the pager has to do when the markdown arrives on stdin.
+crossterm = { version = "0.29.0", features = ["use-dev-tty"] }
+# Without the defaults, which are its HTML writer and the option parsing for its own program.
+pulldown-cmark = { version = "0.13", default-features = false }
+# Ctrl-Z (stopping the whole process group) and asking the terminal its background colour for
+# --theme=auto. crossterm depends on it already.
+rustix = { version = "1", default-features = false, features = ["std", "termios", "process"] }
+# So that no signal leaves the terminal in raw mode. In the tree already, under crossterm.
+signal-hook = { version = "0.3.18", default-features = false, features = ["iterator"] }
+syntect = { version = "5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
+unicode-segmentation = "1"
+unicode-width = "0.2"
+
+[lints]
+workspace = true

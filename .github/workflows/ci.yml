@@ -33,6 +33,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked
       - run: cargo test --workspace --locked
+      # Each tool again on its own: a workspace build unifies crate features across tools (mdview turns on
+      # crossterm's use-dev-tty), but releases build one tool at a time, so test what actually ships.
+      - run: for t in tools/*/; do cargo test --locked -p "$(basename "$t")" || exit 1; done
 
   msrv:
     name: minimum Rust version

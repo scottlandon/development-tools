@@ -6,6 +6,7 @@ members = ["tools/*"]
 edition = "2024"
 rust-version = "1.88"
 publish = false
+# cc-usage's version. Tools are released separately, so others set their own.
 version = "0.1.1"
 license = "MIT"
 repository = "https://github.com/scottlandon/development-tools"

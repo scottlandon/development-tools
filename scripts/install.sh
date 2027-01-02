@@ -3,6 +3,7 @@
 #
 #   scripts/install.sh                 # cc-usage -> ~/.local/bin
 #   scripts/install.sh cc-usage        # same, named explicitly
+#   scripts/install.sh mdview          # another tool
 #   BINDIR=/usr/local/bin scripts/install.sh
 #
 # Everything happens on this machine: it builds from the local checkout and copies one file.
