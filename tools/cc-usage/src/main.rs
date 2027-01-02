@@ -13,7 +13,14 @@ mod worker;
 use agg::Range;
 use app::App;
 use data::Dataset;
-use ratatui::crossterm::event::{self, Event};
+use ratatui_core::terminal::Terminal;
+use ratatui_crossterm::CrosstermBackend;
+use ratatui_crossterm::crossterm::event::{self, Event};
+use ratatui_crossterm::crossterm::execute;
+use ratatui_crossterm::crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use std::io::{Stdout, stdout};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -167,9 +174,8 @@ fn main() -> ExitCode {
         Some(Worker::spawn(roots, Duration::from_secs_f64(args.refresh)))
     };
 
-    let mut terminal = ratatui::init();
-    let res = run(&mut terminal, &mut app, worker.as_ref());
-    ratatui::restore();
+    let res = init_terminal().and_then(|mut terminal| run(&mut terminal, &mut app, worker.as_ref()));
+    restore_terminal();
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -179,7 +185,27 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App, worker: Option<&Worker>) -> std::io::Result<()> {
+type Tui = Terminal<CrosstermBackend<Stdout>>;
+
+/// Raw mode and the alternate screen, with a panic hook that undoes both before the message prints.
+fn init_terminal() -> std::io::Result<Tui> {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        hook(info);
+    }));
+    enable_raw_mode()?;
+    execute!(stdout(), EnterAlternateScreen)?;
+    Terminal::new(CrosstermBackend::new(stdout()))
+}
+
+fn restore_terminal() {
+    if let Err(e) = disable_raw_mode().and_then(|()| execute!(stdout(), LeaveAlternateScreen)) {
+        eprintln!("cc-usage: failed to restore the terminal: {e}");
+    }
+}
+
+fn run(terminal: &mut Tui, app: &mut App, worker: Option<&Worker>) -> std::io::Result<()> {
     let mut last_tick = Instant::now();
     loop {
         if app.dirty {

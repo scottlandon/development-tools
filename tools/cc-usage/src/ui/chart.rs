@@ -5,9 +5,9 @@
 use super::fmt;
 use super::theme::pal;
 use crate::cast;
-use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui_core::buffer::Buffer;
+use ratatui_core::layout::Rect;
+use ratatui_core::style::{Color, Modifier, Style};
 
 pub struct Bucket {
     /// Axis label for the start of this bucket (kept to 5 cells: `MM-DD` / `HH:MM`).

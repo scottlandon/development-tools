@@ -10,11 +10,14 @@ use crate::agg::Agg;
 use crate::app::{App, Metric, View};
 use crate::cast;
 use crate::timeutil::{WEEKDAYS, fmt_local_dt, fmt_local_hm, fmt_md, weekday};
-use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Cell, Paragraph, Row, Table, TableState};
+use ratatui_core::layout::{Constraint, Layout, Rect};
+use ratatui_core::style::{Color, Modifier, Style};
+use ratatui_core::terminal::Frame;
+use ratatui_core::text::{Line, Span};
+use ratatui_widgets::block::Block;
+use ratatui_widgets::borders::BorderType;
+use ratatui_widgets::paragraph::Paragraph;
+use ratatui_widgets::table::{Cell, Row, Table, TableState};
 
 // ------------------------------------------------------------ table plumbing
 

@@ -6,11 +6,11 @@ use super::{chart, fmt, views};
 use crate::app::{App, Metric, View};
 use crate::cast;
 use crate::timeutil::fmt_md;
-use ratatui::Frame;
-use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui_core::layout::Rect;
+use ratatui_core::style::{Modifier, Style};
+use ratatui_core::terminal::Frame;
+use ratatui_core::text::{Line, Span};
+use ratatui_widgets::paragraph::Paragraph;
 
 fn val(m: Metric, cost: f64, tokens: u64) -> String {
     match m {

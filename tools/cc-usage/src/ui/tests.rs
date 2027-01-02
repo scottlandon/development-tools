@@ -8,8 +8,8 @@ use crate::app::{App, View};
 use crate::cast;
 use crate::data::{Dataset, ModelInfo, Row};
 use crate::pricing;
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
+use ratatui_core::backend::TestBackend;
+use ratatui_core::terminal::Terminal;
 use std::sync::Arc;
 
 const TODAY: i32 = 20_400;
@@ -302,7 +302,7 @@ fn live_tab_drops_second_chart_when_short() {
 
 #[test]
 fn live_tab_window_changes_with_t() {
-    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui_crossterm::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let mut app = live_app();
     app.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
     let s = render(&mut app, 120, 34);
@@ -348,8 +348,8 @@ fn live_tab_survives_resize_sweep_and_filters() {
 
 // ----------------------------------------------------------------- themes
 
-use ratatui::buffer::Buffer;
-use ratatui::style::Color;
+use ratatui_core::buffer::Buffer;
+use ratatui_core::style::Color;
 use theme::ThemeId;
 
 fn render_buf(app: &mut App, w: u16, h: u16) -> Buffer {
@@ -704,9 +704,9 @@ fn cost_card_says_n_a_when_nothing_in_view_is_priced() {
 #[test]
 fn footer_shows_the_latest_notice() {
     let mut app = app_with(10, Range::Week);
-    app.on_key(ratatui::crossterm::event::KeyEvent::new(
-        ratatui::crossterm::event::KeyCode::Char('a'),
-        ratatui::crossterm::event::KeyModifiers::NONE,
+    app.on_key(ratatui_crossterm::crossterm::event::KeyEvent::new(
+        ratatui_crossterm::crossterm::event::KeyCode::Char('a'),
+        ratatui_crossterm::crossterm::event::KeyModifiers::NONE,
     ));
     let s = render(&mut app, 100, 24);
     assert!(s.contains("theme: Amber"), "{s}");

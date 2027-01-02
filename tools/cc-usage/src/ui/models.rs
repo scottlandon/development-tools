@@ -4,7 +4,7 @@
 
 use super::theme::{pal, series};
 use crate::data::Dataset;
-use ratatui::style::Color;
+use ratatui_core::style::Color;
 
 /// Tier per family. Mythos shares Fable's tier, and so its hue.
 const FAMILIES: [(&str, u8); 5] = [("haiku", 0), ("sonnet", 1), ("opus", 2), ("fable", 3), ("mythos", 3)];
