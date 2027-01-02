@@ -16,40 +16,8 @@ pub(crate) const STDIN: &str = "-";
 /// lines laid out, so something without an end, or as good as, must be turned away rather than read.
 const LONGEST: u64 = 64 * 1024 * 1024;
 
-/// `O_NONBLOCK`, for opening what may turn out to be a pipe without waiting for its other end. Kept
-/// here because the crates that name it are not otherwise needed. Zero where it is not known, which
-/// leaves only the look at the name before opening.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const NONBLOCK: i32 = if cfg!(any(
-    target_arch = "mips",
-    target_arch = "mips32r6",
-    target_arch = "mips64",
-    target_arch = "mips64r6"
-)) {
-    0x80
-} else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
-    0x4000
-} else {
-    0x800
-};
-#[cfg(any(
-    target_vendor = "apple",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd"
-))]
-const NONBLOCK: i32 = 0x4;
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_vendor = "apple",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "netbsd",
-    target_os = "openbsd"
-)))]
-const NONBLOCK: i32 = 0;
+/// `O_NONBLOCK`, for opening what may turn out to be a pipe without waiting for its other end.
+const NONBLOCK: i32 = rustix::fs::OFlags::NONBLOCK.bits().cast_signed();
 
 /// One input, read whole.
 pub(crate) struct Document {
@@ -143,7 +111,6 @@ fn open(path: &Path) -> io::Result<(File, Metadata)> {
         let metadata = file.metadata()?;
         return Ok((file, metadata));
     }
-    // Where `NONBLOCK` is unknown this is all that keeps a pipe from being opened.
     check(&std::fs::metadata(path)?)?;
     let file = File::options().read(true).custom_flags(NONBLOCK).open(path)?;
     // The name could have been given to something else since; what was opened cannot change.
