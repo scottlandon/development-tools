@@ -81,7 +81,8 @@ Never put real transcripts, project names, or usage figures in issues, PRs, test
 
 The screenshots are scripted with [vhs](https://github.com/charmbracelet/vhs) (`brew install vhs`, which also
 installs ttyd and ffmpeg). Whenever the UI or colours change, regenerate them with `scripts/screenshots.sh` and
-commit the new PNGs; the tapes live in `tools/cc-usage/docs/tapes/`, one per image. Keep them on `--demo` data only.
+commit the new PNGs; the tapes live in `tools/<name>/docs/tapes/`, one per image. Keep them on synthetic data only:
+`--demo` for `cc-usage`, and `tools/mdview/docs/demo.md` for `mdview`.
 
 ## Updating prices
 
