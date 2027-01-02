@@ -7,6 +7,13 @@ syntax-highlighted code and Unicode decorations.
 mdview README.md
 ```
 
+![mdview paging a demo document: headings, a table, a quotation and highlighted Rust code](docs/pager.png)
+
+<sub>[`docs/demo.md`](docs/demo.md), an invented document, in the dark theme. With the light theme, searching
+for "alert":</sub>
+
+![mdview in the light theme with a search match highlighted](docs/search.png)
+
 ## Install
 
 You need macOS or Linux. Windows is not supported.
