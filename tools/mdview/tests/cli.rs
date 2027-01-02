@@ -132,6 +132,26 @@ fn version_and_help() {
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sample.md");
 const README: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/README.md");
 
+/// Lines short enough to be highlighted can still be slow: without a limit these take minutes in
+/// a release build, which gives them a second.
+#[test]
+#[ignore = "an unoptimised build takes a minute over it: cargo test --release -p mdview -- --ignored"]
+fn code_made_to_be_slow_to_highlight_is_not_waited_for() {
+    let line = "a.".repeat(1000);
+    let markdown = format!("```java\n{}```\n", format!("{line}\n").repeat(2000));
+    let started = std::time::Instant::now();
+    let out = run(&["--color=always"], &markdown);
+    let took = started.elapsed();
+    assert!(out.status.success(), "{out:?}");
+    let allowed = if cfg!(debug_assertions) { 180 } else { 10 };
+    assert!(took < std::time::Duration::from_secs(allowed), "took {took:?}");
+    // Every line is still shown, the later ones in a single colour.
+    let text = stdout(&out);
+    assert_eq!(text.lines().count(), 2002, "{text:?}");
+    let plain = text.matches(&line).count();
+    assert!((1..2000).contains(&plain), "{plain} lines left plain: {text:?}");
+}
+
 fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }

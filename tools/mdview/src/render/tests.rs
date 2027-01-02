@@ -272,6 +272,64 @@ fn an_unknown_language_falls_back_to_plain_text() {
     assert_eq!(highlight_colours(&ansi(markdown)).len(), 1);
 }
 
+/// The highlighter's regular expressions take minutes over a line like this one.
+#[test]
+fn a_very_long_line_of_code_is_left_plain_rather_than_waited_for() {
+    let line = "a.".repeat(200 * 1024);
+    for (lang, short) in [("r", "x <- \"s\" # short"), ("erlang", "X = \"s\". % short")] {
+        let markdown = format!("```{lang}\n{short}\n{line}\n{short}\n```");
+        let started = std::time::Instant::now();
+        let styled = ansi(&markdown);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "{lang} took {took:?}");
+        let out: Vec<_> = strip(&styled).lines().map(str::to_owned).collect();
+        assert_eq!(
+            out[1..4],
+            [format!("  {short}"), format!("  {line}"), format!("  {short}")]
+        );
+        assert!(out[4].starts_with("└───"), "{lang}");
+        // The long line is in one colour, and the short ones around it are still highlighted.
+        let styled: Vec<_> = styled.lines().collect();
+        assert_eq!(highlight_colours(styled[2]).len(), 1, "{lang}");
+        assert!(highlight_colours(styled[1]).len() > 1, "{lang}");
+        assert!(highlight_colours(styled[3]).len() > 1, "{lang}");
+    }
+}
+
+#[test]
+fn a_line_of_code_at_the_limit_is_still_highlighted() {
+    let fits = format!("x <- \"{}\"", "s".repeat(HIGHLIGHT_LINE_MAX - 8));
+    assert_eq!(fits.len() + 1, HIGHLIGHT_LINE_MAX, "with its newline");
+    assert!(highlight_colours(&ansi(&format!("```r\n{fits}\n```"))).len() > 1);
+    assert_eq!(highlight_colours(&ansi(&format!("```r\n{fits}s\n```"))).len(), 1);
+}
+
+/// Lines that are each short enough can still be slow, and get slower as they go.
+#[test]
+fn highlighting_stops_when_a_document_has_had_its_time() {
+    let markdown = "```r\nx <- \"s\"\n```\n\n```rust\nlet x = \"s\";\n```\n";
+    let within = |time| {
+        let mut out = Vec::new();
+        render_within(markdown, &options(WIDTH), time, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let unhurried = within(Duration::MAX);
+    assert_eq!(unhurried, ansi(markdown));
+    let code = |styled: &str| -> Vec<usize> {
+        let rows = styled.lines().filter(|l| l.starts_with("  "));
+        rows.map(|l| highlight_colours(l).len()).collect()
+    };
+    assert!(code(&unhurried).iter().all(|&colours| colours > 1), "{unhurried:?}");
+
+    // The first line takes all the time there is, and more.
+    let hurried = within(Duration::from_nanos(1));
+    assert_eq!(code(&hurried)[1..], [1], "{hurried:?}");
+    assert!(code(&hurried)[0] > 1, "{hurried:?}");
+    assert_eq!(code(&within(Duration::ZERO)), [1, 1]);
+    // Nothing is lost or moved by leaving the colour out.
+    assert_eq!(strip(&hurried), strip(&unhurried));
+}
+
 #[test]
 fn a_code_block_without_a_language_has_a_plain_border() {
     let out = lines("```\n# not a heading\n```");
