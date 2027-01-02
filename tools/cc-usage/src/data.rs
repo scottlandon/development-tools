@@ -4,6 +4,7 @@
 use crate::cast;
 use crate::pricing::{self, Price};
 use crate::scan::FileEntry;
+use crate::text;
 use crate::timeutil::LocalDays;
 use std::collections::{BTreeMap, HashMap};
 
@@ -90,7 +91,7 @@ impl Dataset {
             let pi = *project_ix.entry(entry.project.as_str()).or_insert_with(|| {
                 let name = entry.label.clone();
                 ds.projects
-                    .push(name.unwrap_or_else(|| entry.project.trim_start_matches('-').to_string()));
+                    .push(name.unwrap_or_else(|| text::shown(entry.project.trim_start_matches('-')).into_owned()));
                 ds.project_keys.push(entry.project.clone());
                 cast::to_u32(ds.projects.len() - 1)
             });
@@ -221,6 +222,20 @@ mod tests {
         let dup = ds.rows.iter().find(|r| r.ts == 100).unwrap();
         assert_eq!(dup.o, 9, "kept the larger output");
         assert_eq!(dup.session, 0, "attributed to the first file seen");
+    }
+
+    /// A directory can be named anything, and its name is shown when nothing better is known.
+    #[test]
+    fn a_project_known_only_by_its_directory_is_named_without_control_characters() {
+        let mut files = BTreeMap::new();
+        let key = "-tmp-\x1b]0;t\x07-app";
+        files.insert(
+            "a".into(),
+            file(key, "s1", None, "claude-sonnet-5-5", vec![rec(1, 10, 1)]),
+        );
+        let ds = Dataset::build(&files);
+        assert_eq!(ds.projects, ["tmp-^[]0;t^G-app"]);
+        assert_eq!(ds.project_keys, [key], "the key is still the directory's own name");
     }
 
     #[test]

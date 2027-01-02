@@ -8,6 +8,7 @@
 //! only parses what was appended. Everything lives in memory; nothing is written anywhere.
 
 use crate::cast;
+use crate::text;
 use memchr::memmem;
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -157,6 +158,8 @@ pub fn parse_chunk(buf: &[u8], entry: &mut FileEntry) -> usize {
         if entry.label.is_none() {
             entry.label = l.cwd.as_deref().and_then(label);
         }
+        // The name is shown as it is kept, so it is kept fit to show.
+        let model = text::shown(&model);
         let midx = cast::to_u32(if let Some(p) = entry.models.iter().position(|m| m == model.as_ref()) {
             p
         } else {
@@ -252,7 +255,7 @@ fn label_in(cwd: &str, home: &Path) -> Option<String> {
     if p == home {
         return Some("~".into());
     }
-    p.file_name().map(|n| n.to_string_lossy().into_owned())
+    p.file_name().map(text::shown_os)
 }
 
 /// Where Claude Code keeps transcripts (`$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`),
@@ -438,6 +441,17 @@ mod tests {
         let mut e = FileEntry::default();
         parse_chunk(format!("{l}\n").as_bytes(), &mut e);
         assert_eq!((e.recs[0].cw5, e.recs[0].cw1, e.recs[0].cr), (30, 0, 0));
+    }
+
+    /// A transcript is only as trustworthy as whatever wrote to the directory it is in.
+    #[test]
+    fn names_from_a_transcript_are_kept_fit_to_show() {
+        let l = r#"{"timestamp":"2026-11-05T10:00:00Z","cwd":"/tmp/pro\u001b]0;t\u0007j","message":{"id":"a","model":"claude-x\u001b[31m\u009b2J\u007f","usage":{"input_tokens":1,"output_tokens":2}}}"#;
+        let mut e = FileEntry::default();
+        parse_chunk(format!("{l}\n{}\n", l.replace("\"a\"", "\"b\"")).as_bytes(), &mut e);
+        assert_eq!(e.models, ["claude-x^[[31m<9B>2J^?"], "spelled out, and still one model");
+        assert_eq!(e.recs.iter().map(|r| r.model).collect::<Vec<_>>(), [0, 0]);
+        assert_eq!(e.label.as_deref(), Some("pro^[]0;t^Gj"));
     }
 
     #[test]

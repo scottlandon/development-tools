@@ -464,3 +464,67 @@ fn without_a_terminal_it_says_so_and_runs_nothing() {
     assert!(stdout(&out).contains("By model"), "{out:?}");
     assert_eq!(ran, "", "ran tput");
 }
+
+/// What a transcript or a command line says is repeated, but never obeyed: an escape sequence
+/// in a model's name or a mistyped argument is spelled out.
+#[test]
+fn nothing_read_or_typed_can_send_the_terminal_an_escape_sequence() {
+    let projects = scratch("hostile").join("projects");
+    let dir = projects.join("-tmp-app");
+    fs::create_dir_all(&dir).unwrap();
+    let line = r#"{"timestamp":"{DATE}T10:00:00Z","cwd":"/tmp/a\u001b]0;PWN\u0007pp","message":{"id":"m1","model":"claude-\u001b[2J\u009b31mevil-5","usage":{"input_tokens":5,"output_tokens":7}}}"#;
+    fs::write(dir.join("s1.jsonl"), line.replace("{DATE}", &yesterday()) + "\n").unwrap();
+    let out = run(&["--print", "--projects-dir", projects.to_str().unwrap()], &[]);
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains("^[[2J<9B>31mevil-5"), "{text}");
+    assert!(!text.contains(|c: char| c.is_control() && c != '\n'), "{text:?}");
+
+    for args in [
+        &["--frob\x1b]0;PWN\x07"][..],
+        &["--range", "1\x1b[2Jd"],
+        &["--theme", "\u{9b}31mneon"],
+        &["--color", "\x1b[31m"],
+    ] {
+        let out = run(args, &[]);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let said = stderr(&out);
+        assert!(
+            said.starts_with("cc-usage: unknown ") && said.contains('^') | said.contains("<9B>"),
+            "{said:?}"
+        );
+        assert!(
+            !said.contains(|c: char| c.is_control() && c != '\n'),
+            "{args:?}: {said:?}"
+        );
+    }
+}
+
+/// An argument need not be text. Only a directory may be anything else.
+#[cfg(unix)]
+#[test]
+fn an_argument_that_is_not_unicode_is_an_error_and_not_a_panic() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let odd = OsStr::from_bytes(b"caf\xe9\x1b[2J");
+    let run = |args: &[&OsStr]| Command::new(BIN).args(args).env_clear().output().unwrap();
+
+    let out = run(&[odd]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(
+        stderr(&out),
+        "cc-usage: unknown argument 'caf\u{fffd}^[[2J' (try --help)\n"
+    );
+
+    let out = run(&[OsStr::new("--range"), odd]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(
+        stderr(&out),
+        "cc-usage: --range value 'caf\u{fffd}^[[2J' is not valid UTF-8\n"
+    );
+
+    // A directory of that name is looked for like any other, and here not found.
+    let out = run(&[OsStr::new("--print"), OsStr::new("--projects-dir"), odd]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("TOTAL"), "{out:?}");
+}

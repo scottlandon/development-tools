@@ -6,6 +6,7 @@ mod demo;
 mod pricing;
 mod report;
 mod scan;
+mod text;
 mod timeutil;
 mod ui;
 mod worker;
@@ -20,6 +21,7 @@ use ratatui_crossterm::crossterm::execute;
 use ratatui_crossterm::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use std::ffi::OsString;
 use std::io::{IsTerminal, Stdout, stdout};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -63,7 +65,10 @@ struct Args {
     demo: bool,
 }
 
-fn parse_args() -> Result<Args, String> {
+/// Reads the arguments after the program's name. They are taken as the system gives them and
+/// not as `String`s, which would panic on one that is not Unicode; only a directory may be that.
+/// What is wrong with one is said with its control characters spelled out.
+fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
     let mut a = Args {
         range: Range::Week,
         print: false,
@@ -74,10 +79,22 @@ fn parse_args() -> Result<Args, String> {
         truecolor: None,
         demo: false,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = args.into_iter();
     while let Some(arg) = it.next() {
-        let mut val = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
-        match arg.as_str() {
+        let mut path = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
+        let Some(arg) = arg.to_str() else {
+            return Err(format!("unknown argument '{}' (try --help)", text::shown_os(&arg)));
+        };
+        if arg == "--projects-dir" {
+            a.dirs.push(PathBuf::from(path("--projects-dir")?));
+            continue;
+        }
+        let mut val = |name: &str| {
+            path(name)?
+                .into_string()
+                .map_err(|v| format!("{name} value '{}' is not valid UTF-8", text::shown_os(&v)))
+        };
+        match arg {
             "-h" | "--help" => {
                 print!("{}", HELP.replace("{PRICES}", pricing::PRICES_VERIFIED));
                 std::process::exit(0);
@@ -93,7 +110,10 @@ fn parse_args() -> Result<Args, String> {
                     "30d" | "month" => Range::Month,
                     "90d" | "quarter" => Range::Quarter,
                     "all" => Range::All,
-                    other => return Err(format!("unknown range '{other}' (use 1d, 7d, 30d, 90d, all)")),
+                    other => {
+                        let other = text::shown(other);
+                        return Err(format!("unknown range '{other}' (use 1d, 7d, 30d, 90d, all)"));
+                    }
                 }
             }
             "--print" => a.print = true,
@@ -103,7 +123,6 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|_| "--days needs a number")?
                     .clamp(1, 3650);
             }
-            "--projects-dir" => a.dirs.push(PathBuf::from(val("--projects-dir")?)),
             "--refresh" => {
                 let secs: f64 = val("--refresh")?.parse().map_err(|_| "--refresh needs a number")?;
                 if !secs.is_finite() {
@@ -113,26 +132,31 @@ fn parse_args() -> Result<Args, String> {
             }
             "--theme" => {
                 let v = val("--theme")?;
-                a.theme = ui::theme::ThemeId::parse(&v)
-                    .ok_or_else(|| format!("unknown theme '{v}' (choose from: {})", ui::theme::ThemeId::list()))?;
+                a.theme = ui::theme::ThemeId::parse(&v).ok_or_else(|| {
+                    let (v, themes) = (text::shown(&v), ui::theme::ThemeId::list());
+                    format!("unknown theme '{v}' (choose from: {themes})")
+                })?;
             }
             "--color" => {
                 a.truecolor = match val("--color")?.as_str() {
                     "auto" => None,
                     "truecolor" | "24bit" => Some(true),
                     "256" => Some(false),
-                    other => return Err(format!("unknown --color '{other}' (use auto, truecolor, 256)")),
+                    other => {
+                        let other = text::shown(other);
+                        return Err(format!("unknown --color '{other}' (use auto, truecolor, 256)"));
+                    }
                 }
             }
             "--demo" => a.demo = true,
-            other => return Err(format!("unknown argument '{other}' (try --help)")),
+            other => return Err(format!("unknown argument '{}' (try --help)", text::shown(other))),
         }
     }
     Ok(a)
 }
 
 fn main() -> ExitCode {
-    let args = match parse_args() {
+    let args = match parse_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("cc-usage: {e}");
@@ -177,7 +201,7 @@ fn main() -> ExitCode {
         app.on_msg(Msg::Scanning(false));
         None
     } else {
-        app.roots = roots.iter().map(|p| p.display().to_string()).collect();
+        app.roots = roots.iter().map(|p| text::shown_os(p.as_os_str())).collect();
         Some(Worker::spawn(roots, Duration::from_secs_f64(args.refresh)))
     };
 
